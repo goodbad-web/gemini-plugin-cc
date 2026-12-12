@@ -41,7 +41,7 @@ Argument handling:
 - If the user needs custom review instructions or more adversarial framing, they should use `/gemini:adversarial-review`.
 
 Foreground flow:
-- Run:
+- Run, passing `timeout: 600000` on the `Bash` call, because reviews often take several minutes and the default Bash timeout is 2 minutes:
 ```bash
 node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review "$ARGUMENTS"
 ```
@@ -55,8 +55,15 @@ Background flow:
 Bash({
   command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review "$ARGUMENTS"`,
   description: "Gemini review",
-  run_in_background: true
+  run_in_background: true,
+  timeout: 600000
 })
 ```
-- Do not call `BashOutput` or wait for completion in this turn.
+- Do not read the background command's output or wait for completion in this turn.
 - After launching the command, tell the user: "Gemini review started in the background. Check `/gemini:status` for progress."
+- When Claude Code later tells you that the background command finished, present its stdout verbatim. That stdout is the review.
+
+Job lifecycle rules (apply to both flows):
+- The review runs in a detached worker process, and the command only follows it. A killed or timed-out `Bash` call does not lose the review.
+- If the command output says the job is still running (the command stops following after 9 minutes), present that notice verbatim. It names the job id; the user continues with `/gemini:status <job-id> --wait` and reads the review with `/gemini:result <job-id>`.
+- If the `Bash` call itself times out or is killed, do not run the review again. Tell the user it is probably still running and that `/gemini:status` shows it.

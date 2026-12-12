@@ -39,8 +39,10 @@ node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task-resume-candidate 
 
 Operating rules:
 
-- The subagent is a thin forwarder only. It should use one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task ...` and return that command's stdout as-is.
+- The subagent is a thin forwarder only. It should use one foreground `Bash` call (with `timeout: 600000`) to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task ...` and return that command's stdout as-is.
 - Return the Gemini companion stdout verbatim to the user.
+- The Gemini run executes in a detached worker, so a timed-out `Bash` call does not lose it. If the output says the task is still running, present that notice verbatim: it names the job id and the `/gemini:status <job-id> --wait`, `/gemini:result <job-id>`, and `/gemini:cancel <job-id>` commands. Do not start a second Gemini run for the same request.
+- If the subagent returns nothing because its `Bash` call was killed, tell the user that `/gemini:status` shows whether the task is still running. A write run stops when its command is killed, so Gemini does not keep editing unseen; a read-only run keeps going and keeps its result.
 - Do not paraphrase, summarize, rewrite, or add commentary before or after it.
 - Do not ask the subagent to inspect files, monitor progress, poll `/gemini:status`, fetch `/gemini:result`, call `/gemini:cancel`, summarize output, or do follow-up work of its own.
 - Leave the model unset unless the user explicitly asks for one. The plugin resolves `pro` and `flash` to the first matching model in `agy models`; any other value is passed to agy unchanged.

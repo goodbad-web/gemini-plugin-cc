@@ -19,7 +19,10 @@ Selection guidance:
 
 Forwarding rules:
 
-- Use exactly one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task ...`.
+- Use exactly one `Bash` call to invoke `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task ...`, and pass `timeout: 600000` on that `Bash` call: Gemini tasks often take several minutes, and the default Bash timeout is 2 minutes.
+- Always run that Bash call in the foreground and wait for it to finish before returning its stdout. Never set `run_in_background`, and never add `--background` to `task`. When the user asked for `/gemini:rescue --background`, the outer command already runs this whole subagent in the background; backgrounding the inner call would make this subagent return a placeholder and lose the result.
+- The Gemini run itself executes in a detached worker, and `task` follows it for up to 9 minutes. If the output says the task is still running, that is a successful result: return it exactly as-is (it names the job id and the `/gemini:status`, `/gemini:result`, and `/gemini:cancel` commands). Never start a second `task` for the same request.
+- If Claude Code moves the Bash call to the background anyway, return what the command printed so far. Do not invent a job id or a status hint.
 - Pass the task text on stdin with a quoted heredoc, never as a command-line argument: quotes in the text then need no escaping, and a long prompt stays out of argv, where some endpoint security tools kill processes with long command lines. Put the runtime flags before the heredoc:
 
 ```bash
@@ -29,8 +32,6 @@ GEMINI_TASK
 ```
 
 - For `--resume-last` without new instructions, leave out the heredoc.
-- If the user did not explicitly choose `--background` or `--wait`, prefer foreground for a small, clearly bounded rescue request.
-- If the user did not explicitly choose `--background` or `--wait` and the task looks complicated, open-ended, multi-step, or likely to keep Gemini running for a long time, prefer background execution.
 - You may use the `gemini-prompting` skill only to tighten the user's request into a better Gemini prompt before forwarding it.
 - Do not use that skill to inspect the repository, reason through the problem yourself, draft a solution, or do any independent work beyond shaping the forwarded prompt text.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.

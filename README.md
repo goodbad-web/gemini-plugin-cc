@@ -171,7 +171,7 @@ Examples:
 
 ### `/gemini:result`
 
-Shows the final stored Gemini output for a finished job, with the agy conversation ID and an `agy --conversation <id>` command. Run that command from the repository root to continue the conversation directly in agy.
+Shows the final stored Gemini output for a finished job, with the agy conversation ID and an `agy --conversation <id>` command. Run that command from the repository root to continue the conversation directly in agy. For a job that is still running it says so; `/gemini:status <id> --wait` waits for it.
 
 Review and task output ends with the tool calls the plugin's guard blocked, if any, and the run's token usage, for example `Usage: 45,251 tokens (43,680 input, 1,571 output)`. agy counts usage against your account's quota per model.
 
@@ -184,7 +184,7 @@ Examples:
 
 ### `/gemini:cancel`
 
-Cancels an active background Gemini job and stops its agy process group.
+Cancels an active Gemini job and stops its agy process group. This includes a job that a foreground command handed back after its wait ran out (see [Long runs](#long-runs)).
 
 Examples:
 
@@ -390,6 +390,21 @@ No. OpenAI's transfer command relies on Codex importing Claude Code sessions nat
 
 Not supported. On Windows the tool guard is off, because its hook is a POSIX shell command, so read-only runs rely on agy's own permission checks and write runs have no commit or push guard. `/gemini:setup` warns about this.
 
+## Long runs
+
+Every review and task runs in a detached worker process; the command you started only follows it and prints its progress and output. Claude Code stops a Bash command after 10 minutes at most, so a command stops following after 9 minutes and prints the job id instead:
+
+```text
+Gemini Task task-abc123 is still running: this command stopped following it after 9 minute(s), and Gemini keeps working in the background.
+- Wait for it: /gemini:status task-abc123 --wait
+- Read the result when it finishes: /gemini:result task-abc123
+- Stop it: /gemini:cancel task-abc123
+```
+
+Set `GEMINI_COMPANION_WAIT_BUDGET_MS`, or pass `--wait-budget-ms` to the companion, to change the 9 minutes.
+
+If the command itself is stopped, for example with Esc, a write run stops too, so Gemini does not keep editing your files unseen. A read-only review or task keeps running, and `/gemini:result` shows its output when it finishes; `/gemini:cancel` stops it. The stop-time review gate runs its review inside the hook and is not affected.
+
 ## Troubleshooting
 
 Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the models your account can use. The messages below are the ones the plugin prints.
@@ -404,6 +419,7 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `agy did not load the plugin's tool guard` | The installed agy no longer loads the guard. Update the plugin, and report your agy version if that does not help. |
 | `shell command(s) failed with "Operation not permitted"` | agy's sandbox keeps commands from writing to the repository. Run `/gemini:setup --disable-sandbox` if Gemini needs to build or install. |
 | `Gemini did not return valid structured JSON` | The review model answered in prose. Rerun the review, or pick another model with `--model`. |
+| `... is still running: this command stopped following it` | The run took longer than the command waits. Use the `/gemini:status <id> --wait` and `/gemini:result <id>` commands the message lists; see [Long runs](#long-runs). |
 
 ## Versioning
 

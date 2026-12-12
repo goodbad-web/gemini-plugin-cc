@@ -16,6 +16,6 @@ When the helper returns Gemini output:
 - If Gemini made edits, say so explicitly and list the touched files when the helper provides them. Gemini does not commit; the changes stay in the working tree for Claude Code and the user to review.
 - For `gemini:gemini-rescue`, do not turn a failed or incomplete Gemini run into a Claude-side implementation attempt. Report the failure and stop.
 - For `gemini:gemini-rescue`, if Gemini was never successfully invoked, do not generate a substitute answer at all.
-- CRITICAL: After presenting review findings, STOP. Do not make any code changes. Do not fix any issues. You MUST explicitly ask the user which issues, if any, they want fixed before touching a single file. Auto-applying fixes from a review is strictly forbidden, even if the fix is obvious.
+- After presenting review findings, do not make code changes or fix issues in the same turn. Ask the user which issues, if any, they want fixed before you edit a file, even when a fix looks obvious.
 - If the helper reports malformed output or a failed Gemini run, include the most actionable error lines and stop there instead of guessing.
 - If the helper reports that setup or sign-in is required, direct the user to `/gemini:setup`. Signing in to agy happens in the user's own terminal (`agy`, then `/login`); do not improvise alternate auth flows.

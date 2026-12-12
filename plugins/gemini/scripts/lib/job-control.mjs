@@ -178,7 +178,7 @@ export function enrichJob(job, options = {}) {
 export const STALE_JOB_MESSAGE =
   "The Gemini job's process exited without finishing, for example after a restart, a crash, or a killed terminal.";
 
-function processAlive(pid) {
+export function processAlive(pid) {
   try {
     process.kill(pid, 0);
     return true;
@@ -298,6 +298,16 @@ export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  if (reference) {
+    // Match the id against every job first, so a job that is still running says so instead of
+    // "No job found".
+    const job = matchJobReference(jobs, reference);
+    if (job.status === "queued" || job.status === "running") {
+      throw new Error(`Job ${job.id} is still ${job.status}. Check /gemini:status ${job.id} and try again once it finishes.`);
+    }
+    return { workspaceRoot, job };
+  }
+
   const selected = matchJobReference(
     jobs,
     reference,

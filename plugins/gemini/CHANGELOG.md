@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.0
+
+Fixes and changes taken from open pull requests of OpenAI's codex-plugin-cc, adapted to this plugin.
+
+- Review context no longer follows untracked symlinks. A link to a file outside the repository put that file's contents into the review prompt, past the read-only guard, and a link to `/dev/zero` could crash the companion. The context now shows the link and its target instead (upstream #586).
+- Review context stays bounded when a repository has thousands of untracked files, for example an unignored `node_modules`: after the budget runs out, the remaining untracked files are not read and get one line together, and the Git Status and "Files Without Inline Diff" sections are capped (upstream #461).
+- Foreground reviews and tasks run in a detached worker that the command follows. After 9 minutes, below the 10-minute cap of Claude Code's Bash tool, the command prints the job id with `/gemini:status`, `/gemini:result`, and `/gemini:cancel` instead of being cut off and losing the result. `--wait-budget-ms` and `GEMINI_COMPANION_WAIT_BUDGET_MS` change the 9 minutes, and the `--json` output of a handed-back job has `stillRunning: true`. A write run still stops when its command is stopped, for example with Esc; a read-only run keeps going and keeps its result (upstream #590, #797).
+- The commands and the `gemini:gemini-rescue` subagent pass `timeout: 600000` on their Bash calls; before, Claude Code's default 2-minute timeout applied to foreground reviews and rescues. The subagent always runs its Bash call in the foreground: `/gemini:rescue --background` already backgrounds the whole subagent, and a backgrounded inner call returned a placeholder instead of Gemini's answer (upstream #608, #797).
+- `/gemini:result <id>` of a job that is still running says so instead of "No job found" (upstream #504).
+- A review whose run failed or was interrupted is shown as failed, with the error. Before, JSON from an interim answer could be rendered as the review's verdict (upstream #465).
+- SessionEnd only drops the records of jobs it stops. Finished jobs stay, so a resumed session can still read their results and continue their conversation (upstream #567).
+- The review gate passes every line of a BLOCK answer to Claude, not only the first, and when the review answers without an ALLOW or BLOCK line the message shows what it said (upstream #709).
+- `-m` and `-C` are no longer short forms of `--model` and `--cwd`. They turned review focus such as "python -m pytest" or "make -C build" into options (upstream #702).
+- `--cwd` with a path that is not a directory says so, instead of reporting a missing agy or git (upstream #574).
+- `--help` prints the command's usage. Before, `task --help` started a Gemini run with the prompt "--help", and `cancel "<id> --help"` cancelled the job. Focus text that mentions `--help` is still focus text (upstream #681).
+- Branch reviews without `--base` compare with `origin/<default branch>` when `origin/HEAD` is set, instead of a local branch of the same name that may be missing or behind (upstream #658).
+- Command text no longer names the `BashOutput` tool, and the review-handling rule is worded without capitals (upstream #799).
+
 ## 1.1.1
 
 - SessionStart compares each export with the last export of that variable in `CLAUDE_ENV_FILE`, because that is the one Bash uses. Before, a value that changed and then changed back stayed at the middle value. The hook still only appends, so lines that other plugins' hooks wrote to the same file stay.

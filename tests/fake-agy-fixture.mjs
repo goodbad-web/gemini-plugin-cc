@@ -31,6 +31,9 @@ export const FAKE_MODELS = [
  * - "review-fenced": returns the review JSON in a Markdown fence without structured output.
  * - "review-invalid": returns prose instead of review JSON.
  * - "stop-block": answers stop-gate prompts with BLOCK.
+ * - "stop-block-multiline": answers stop-gate prompts with BLOCK and details on later lines.
+ * - "stop-unexpected": answers stop-gate prompts without an ALLOW or BLOCK line.
+ * - "review-failed-json": writes a complete review JSON, then fails the turn.
  * - "no-pro-models": `agy models` lists no Pro model.
  * - "guard-ignored": loads no hooks, like an agy that stopped reading `--add-dir` folders, then
  *   starts a `git push` and keeps running until it is signalled.
@@ -39,6 +42,7 @@ export const FAKE_MODELS = [
  * - "sandbox-denied": runs `mkdir build`, which fails like agy's sandbox makes it fail.
  * - "web-fetch": fetches a URL with read_url_content.
  * - "partial-json-error": starts a JSON answer, then fails the turn.
+ * - "delayed": waits two seconds before it answers like "ok".
  */
 export function installFakeAgy(binDir, behavior = "ok") {
   const statePath = path.join(binDir, "fake-agy-state.json");
@@ -299,9 +303,19 @@ if (BEHAVIOR === "forbidden-tools") {
   tool("invoke_subagent", { Subagents: [{ Prompt: "List the files.", TypeName: "research" }] });
 }
 
+if (BEHAVIOR === "delayed" && !prompt.includes("Reply with exactly the word OK")) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+}
+
 if (prompt.includes("Reply with exactly the word OK")) {
   finish("SUCCESS", { response: say("OK") });
 } else if (prompt.includes("Run a stop-gate review of the previous Claude turn.")) {
+  if (BEHAVIOR === "stop-block-multiline") {
+    finish("SUCCESS", { response: say("BLOCK: Two issues remain.\\n1. Missing empty-state guard in app.js.\\n2. The new test never runs the error path.") });
+  }
+  if (BEHAVIOR === "stop-unexpected") {
+    finish("SUCCESS", { response: say("I think the turn looks mostly fine.") });
+  }
   finish("SUCCESS", { response: say(BEHAVIOR === "stop-block" ? "BLOCK: Missing empty-state guard in app.js." : "ALLOW: No blocking issues found in the previous turn.") });
 } else if (prompt.includes("performing an adversarial software review") || prompt.includes("performing a code review")) {
   const review = prompt.includes("performing an adversarial software review")
@@ -311,6 +325,10 @@ if (prompt.includes("Reply with exactly the word OK")) {
     : reviewObject("approve", "No material issues found.", []);
   if (BEHAVIOR === "review-invalid") {
     finish("SUCCESS", { response: say("Looks good to me overall.") });
+  }
+  if (BEHAVIOR === "review-failed-json") {
+    say(JSON.stringify(reviewObject("approve", "Interim answer before the failure.", [])));
+    finish("ERROR", { error: "the model stream was interrupted" });
   }
   if (BEHAVIOR === "review-fenced") {
     finish("SUCCESS", { response: say("Here is the review:\\n\\n\`\`\`json\\n" + JSON.stringify(review) + "\\n\`\`\`") });

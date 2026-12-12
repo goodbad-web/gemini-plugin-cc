@@ -314,6 +314,20 @@ test("review reports a failed agy run instead of a parse error", () => {
   assert.match(result.stdout, /agy is not signed in or its sign-in expired/);
 });
 
+test("review never shows a failed run's interim JSON as its verdict", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("review-failed-json");
+
+  const result = companion(["review"], { cwd: repo, env });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stdout, /Gemini run failed\./);
+  assert.match(result.stdout, /the model stream was interrupted/);
+  assert.doesNotMatch(result.stdout, /Verdict: approve/);
+  const json = JSON.parse(companion(["review", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(json.result, null);
+});
+
 test("review rejects focus text and unsupported scopes", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake();
@@ -427,7 +441,7 @@ test("read-only tasks stay read-only and resolve --model flash", () => {
   const repo = makeRepo();
   const { binDir, env } = setupFake();
 
-  const result = companion(["task", "-m", "flash", "explain the build"], { cwd: repo, env });
+  const result = companion(["task", "--model", "flash", "explain the build"], { cwd: repo, env });
 
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /Handled the requested task\./);
@@ -437,6 +451,58 @@ test("read-only tasks stay read-only and resolve --model flash", () => {
   assert.match(invocation.prompt, /^<read_only_run>\nThis run is read-only\. You can read files inside .+ with view_file\./);
   assert.match(invocation.prompt, /Files in the repository:\nREADME\.md\n<\/read_only_run>\n\nexplain the build$/);
   assert.equal(flagValue(invocation.args, "--model"), "gemini-3.8-flash");
+});
+
+test("-m and -C in review focus and task text stay text", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake();
+
+  const review = companion(["adversarial-review", "check that python -m pytest and make -C build still work"], { cwd: repo, env });
+  assert.equal(review.status, 0, review.stderr);
+  assert.match(lastInvocation(binDir).prompt, /User focus: check that python -m pytest and make -C build still work/);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), null);
+
+  const task = companion(["task", "run python -m pytest"], { cwd: repo, env });
+  assert.equal(task.status, 0, task.stderr);
+  assert.match(lastInvocation(binDir).prompt, /run python -m pytest$/);
+});
+
+test("--cwd that is not a directory is reported as such", () => {
+  const { env } = setupFake();
+
+  const result = companion(["task", "--cwd", path.join(makeTempDir(), "missing"), "hello"], { cwd: ROOT, env });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /--cwd .*missing is not a directory\./);
+  assert.doesNotMatch(result.stderr, /agy is not available|git is not installed/);
+});
+
+test("--help prints usage instead of running the command", async () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("slow-task");
+
+  const launched = JSON.parse(companion(["task", "--background", "--json", "slow"], { cwd: repo, env }).stdout);
+  await waitFor(() => JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+  const invocations = headlessInvocations(binDir).length;
+
+  const cancelHelp = companion(["cancel", `${launched.jobId} --help`], { cwd: repo, env });
+  assert.equal(cancelHelp.status, 0, cancelHelp.stderr);
+  assert.match(cancelHelp.stdout, /Usage:\n  node scripts\/gemini-companion\.mjs cancel \[job-id\]/);
+  assert.equal(JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.status, "running");
+
+  for (const args of [["task", "--help"], ["review", "--wait --help"], ["adversarial-review", "-h"]]) {
+    const help = companion(args, { cwd: repo, env });
+    assert.equal(help.status, 0, help.stderr);
+    assert.match(help.stdout, new RegExp(`Usage:\\n  node scripts/gemini-companion\\.mjs ${args[0]} `));
+  }
+  assert.equal(headlessInvocations(binDir).length, invocations, "no Gemini run started");
+
+  // Focus text that mentions --help is still focus text.
+  installFakeAgy(binDir, "ok");
+  const focused = companion(["adversarial-review", "check the --help output"], { cwd: repo, env });
+  assert.equal(focused.status, 0, focused.stderr);
+  assert.match(lastInvocation(binDir).prompt, /User focus: check the --help output/);
+  assert.equal(companion(["cancel", launched.jobId], { cwd: repo, env }).status, 0);
 });
 
 test("task validates --effort and passes concrete models through", () => {
@@ -591,6 +657,73 @@ test("result returns the stored review output with its conversation id", () => {
   assert.match(result.stdout, /Conversation ID: conv-1/);
 });
 
+test("result names a job that is still running instead of saying it does not exist", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("slow-task");
+
+  const launched = JSON.parse(companion(["task", "--background", "--json", "slow"], { cwd: repo, env }).stdout);
+  await waitFor(() => JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+
+  const result = companion(["result", launched.jobId], { cwd: repo, env });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, new RegExp(`Job ${launched.jobId} is still running`));
+  assert.doesNotMatch(result.stderr, /No job found/);
+  assert.equal(companion(["cancel", launched.jobId], { cwd: repo, env }).status, 0);
+});
+
+test("a foreground task that outlives its wait budget hands back a job id that status and result resolve", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("delayed");
+
+  const started = companion(["task", "--wait-budget-ms", "200", "--json", "investigate slowly"], { cwd: repo, env });
+
+  assert.equal(started.status, 0, started.stderr);
+  const payload = JSON.parse(started.stdout);
+  assert.equal(payload.stillRunning, true);
+  assert.match(payload.jobId, /^task-/);
+  const text = companion(["task", "--wait-budget-ms", "200", "investigate slowly again"], { cwd: repo, env });
+  assert.match(text.stdout, /is still running: this command stopped following it after .* minute\(s\)/);
+  assert.match(text.stdout, /\/gemini:status task-\S+ --wait/);
+  assert.match(text.stdout, /\/gemini:result task-\S+/);
+
+  const waited = companion(["status", payload.jobId, "--wait", "--timeout-ms", "20000", "--json"], { cwd: repo, env });
+  assert.equal(JSON.parse(waited.stdout).job.status, "completed");
+  const result = companion(["result", payload.jobId], { cwd: repo, env });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task\./);
+});
+
+test("a foreground review prints the worker's progress and output like an in-process run", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("delayed");
+
+  const result = companion(["review"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^# Gemini Review/);
+  assert.match(result.stderr, /^\[gemini\] /m);
+});
+
+test("a read-only foreground run keeps its result when its command is killed", { skip: process.platform === "win32" }, async () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("delayed");
+  const follower = spawn(process.execPath, [SCRIPT, "review"], { cwd: repo, env, stdio: "ignore" });
+
+  await waitFor(() => lastInvocation(binDir)?.pid);
+  follower.kill("SIGKILL");
+
+  const job = await waitFor(
+    () => {
+      const latest = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+      return latest?.jobClass === "review" ? latest : null;
+    },
+    { timeoutMs: 30000 }
+  );
+  assert.equal(job.status, "completed");
+  assert.match(companion(["result", job.id], { cwd: repo, env }).stdout, /^# Gemini Review/);
+});
+
 test("cancel stops a background task and its agy process group", async () => {
   const repo = makeRepo();
   const { binDir, env } = setupFake("stubborn");
@@ -634,6 +767,9 @@ test("agy stops when its companion is killed without a chance to clean up", { sk
   // Generous limits: these waits end as soon as the processes are gone, but a loaded machine can
   // take several seconds to schedule the runner's watchdog.
   await waitFor(() => !processAlive(fakePid), { timeoutMs: 30000 });
+  const job = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout).latestFinished;
+  assert.equal(job.status, "cancelled");
+  assert.match(job.errorMessage, /command that started this write run was stopped/);
   // The runner outlives the companion long enough to remove the guard folder.
   for (const guardDir of lastInvocation(binDir).addDirs) {
     await waitFor(() => !fs.existsSync(guardDir), { timeoutMs: 30000, describe: () => listFolder(guardDir) });
@@ -733,7 +869,7 @@ test("companion state ignores another plugin's CLAUDE_PLUGIN_DATA", () => {
   assert.equal(fs.readdirSync(path.join(ownData, "state")).length, 1);
 });
 
-test("session end stops running jobs of the ending session and drops its records", async () => {
+test("session end stops running jobs of the ending session, drops their records, and keeps finished jobs", async () => {
   const repo = makeRepo();
   const { binDir } = setupFake("slow-task");
   const env = buildEnv(binDir, { GEMINI_COMPANION_SESSION_ID: "ending-session" });
@@ -744,6 +880,11 @@ test("session end stops running jobs of the ending session and drops its records
     return job.geminiPid ? job : null;
   });
 
+  const stateFile = path.join(resolveStateDir(repo), "state.json");
+  const before = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  before.jobs.push({ id: "task-finished", status: "completed", sessionId: "ending-session", jobClass: "task", threadId: "conv-1" });
+  fs.writeFileSync(stateFile, JSON.stringify(before));
+
   const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,
     env,
@@ -752,8 +893,11 @@ test("session end stops running jobs of the ending session and drops its records
 
   assert.equal(ended.status, 0, ended.stderr);
   await waitFor(() => !processAlive(running.geminiPid), { timeoutMs: 30000 });
-  const state = JSON.parse(fs.readFileSync(path.join(resolveStateDir(repo), "state.json"), "utf8"));
-  assert.equal(state.jobs.some((job) => job.sessionId === "ending-session"), false);
+  const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+  assert.deepEqual(
+    state.jobs.filter((job) => job.sessionId === "ending-session").map((job) => job.id),
+    ["task-finished"]
+  );
 });
 
 test("stop hook reviews the working tree and blocks on findings when the gate is enabled", () => {
@@ -829,6 +973,28 @@ test("stop hook lets the stop through with a message when the review cannot run"
 
   assert.equal(output.decision, undefined);
   assert.match(output.systemMessage, /could not run, so this stop goes through\. The review failed: agy is not signed in/);
+});
+
+test("stop hook passes on every line of a BLOCK answer", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("stop-block-multiline");
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+
+  const output = stopHook(repo, env);
+
+  assert.equal(output.decision, "block");
+  assert.match(output.reason, /Two issues remain\.\n1\. Missing empty-state guard in app\.js\.\n2\. The new test never runs the error path\./);
+});
+
+test("stop hook shows what the review said when it lacks an ALLOW or BLOCK line", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("stop-unexpected");
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+
+  const output = stopHook(repo, env);
+
+  assert.equal(output.decision, undefined);
+  assert.match(output.systemMessage, /without the ALLOW or BLOCK line it was asked for\. It answered: I think the turn looks mostly fine\./);
 });
 
 test("stop hook stops blocking after three blocks in a row in one session", () => {

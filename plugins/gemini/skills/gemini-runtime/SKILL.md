@@ -22,6 +22,7 @@ GEMINI_TASK
 
 Execution rules:
 - The rescue subagent is a forwarder, not an orchestrator. Its only job is to invoke `task` once and return that stdout unchanged.
+- Pass `timeout: 600000` on the `Bash` call. The Gemini run executes in a detached worker and `task` follows it for up to 9 minutes (`--wait-budget-ms`); when that runs out it prints a notice that the task is still running, with the job id and follow-up commands. Return that notice as-is: it is a successful result, and the job keeps running.
 - Prefer the helper over hand-rolled `git`, direct `agy` invocations, or any other Bash activity.
 - Do not call `setup`, `review`, `adversarial-review`, `status`, `result`, or `cancel` from `gemini:gemini-rescue`.
 - Use `task` for every rescue request, including diagnosis, planning, research, and explicit fix requests.
@@ -34,6 +35,7 @@ Execution rules:
 
 Command selection:
 - Use exactly one `task` invocation per rescue handoff.
+- Always run that Bash call in the foreground and wait for it. The outer rescue command owns backgrounding the whole subagent; the subagent must wait for `task` and return its completed stdout. Never use `run_in_background` or `task --background`.
 - If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text.
 - If the forwarded request includes `--model`, pass it through to `task`.
 - If the forwarded request includes `--effort`, pass it through to `task`.

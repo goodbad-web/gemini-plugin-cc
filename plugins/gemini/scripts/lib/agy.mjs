@@ -1070,6 +1070,16 @@ export function parseStructuredOutput(rawOutput, fallback = {}) {
     return { parsed: structuredOutput, parseError: null, rawOutput: rawOutput ?? "", ...rest };
   }
   const { structuredOutput: _ignored, ...rest } = fallback;
+  // A failed or interrupted run can leave JSON from an interim answer in its last message. That
+  // is not the review's verdict, so a failed run never yields a parsed result.
+  if (typeof rest.status === "number" && rest.status !== 0) {
+    return {
+      parsed: null,
+      parseError: rest.failureMessage || `Gemini exited with status ${rest.status}.`,
+      rawOutput: rawOutput ?? "",
+      ...rest
+    };
+  }
   if (!rawOutput) {
     return {
       parsed: null,

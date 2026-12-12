@@ -72,7 +72,7 @@ test("default branch names with special characters are passed to git literally",
   const context = collectReviewContext(cwd, target);
 
   assert.equal(target.mode, "branch");
-  assert.equal(target.baseRef, branchName);
+  assert.equal(target.baseRef, `origin/${branchName}`);
   assert.match(context.content, /Branch Diff/);
   assert.equal(fs.existsSync(helperOutputPath), false);
 });
@@ -142,7 +142,7 @@ test("collectReviewContext skips untracked directories in working tree review", 
   assert.match(context.content, /### \.claude\/worktrees\/agent-test\/\n\(skipped: directory\)/);
 });
 
-test("collectReviewContext skips broken untracked symlinks instead of crashing", () => {
+test("collectReviewContext shows broken untracked symlinks as links instead of crashing", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
   fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
@@ -154,8 +154,25 @@ test("collectReviewContext skips broken untracked symlinks instead of crashing",
   const context = collectReviewContext(cwd, target);
 
   assert.equal(target.mode, "working-tree");
-  assert.match(context.content, /### broken-link/);
-  assert.match(context.content, /skipped: broken symlink or unreadable file/i);
+  assert.match(context.content, /### broken-link\n\(symlink -> missing-target\)/);
+});
+
+test("collectReviewContext never reads the target of an untracked symlink", { skip: process.platform === "win32" }, () => {
+  const outside = makeTempDir();
+  fs.writeFileSync(path.join(outside, "secret.txt"), "SECRET-OUTSIDE-REPO\n");
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('v1');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.symlinkSync(path.join(outside, "secret.txt"), path.join(cwd, "leak.txt"));
+  fs.symlinkSync("/dev/zero", path.join(cwd, "zero"));
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}));
+
+  assert.doesNotMatch(context.content, /SECRET-OUTSIDE-REPO/);
+  assert.match(context.content, /### leak\.txt\n\(symlink -> .*secret\.txt\)/);
+  assert.match(context.content, /### zero\n\(symlink -> \/dev\/zero\)/);
 });
 
 test("collectReviewContext inlines every changed file while the diff fits the budget", () => {
@@ -241,7 +258,8 @@ test("collectReviewContext lists untracked files it could not inline once the bu
   assert.equal(context.fileCount, 2);
   assert.match(context.content, /## Untracked Files/);
   assert.doesNotMatch(context.content, /UNTRACKED_RISK_MARKER/);
-  assert.match(context.content, /### new-risk\.js\n\(omitted: review budget exhausted; read it with view_file\)/);
+  assert.match(context.content, /\(1 more untracked file\(s\) not inlined: the review budget is exhausted/);
+  assert.match(context.content, /## Files Without Inline Diff\n\n(?:.*\n)*new-risk\.js/);
   assert.ok(context.omittedFiles.includes("new-risk.js"));
 });
 
@@ -278,8 +296,58 @@ test("collectReviewContext counts untracked files against the same budget", () =
   assert.equal(context.truncated, true);
   assert.match(context.content, /ffff/);
   assert.doesNotMatch(context.content, /ssss/);
-  assert.match(context.content, /### second\.js\n\(omitted: review budget exhausted; read it with view_file\)/);
+  assert.match(context.content, /\(1 more untracked file\(s\) not inlined/);
   assert.deepEqual(context.omittedFiles, ["second.js"]);
+});
+
+test("collectReviewContext stays bounded when thousands of files are untracked", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const a = 1;\n");
+  run("git", ["add", "a.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const vendor = path.join(cwd, "node_modules", "some-package-with-a-long-name", "lib");
+  fs.mkdirSync(vendor, { recursive: true });
+  for (let index = 0; index < 6000; index += 1) {
+    fs.writeFileSync(path.join(vendor, `module-number-${index}.js`), `export const v${index} = ${index};\n`);
+  }
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}), { maxInlineDiffBytes: 4096 });
+  const section = (title) => context.content.split(`## ${title}\n`)[1]?.split("\n## ")[0] ?? "";
+
+  assert.ok(context.omittedFiles.length > 5900);
+  assert.ok(Buffer.byteLength(section("Git Status"), "utf8") < 70 * 1024);
+  assert.match(section("Git Status"), /more status entries not shown/);
+  assert.ok(Buffer.byteLength(section("Untracked Files"), "utf8") < 8 * 1024);
+  assert.ok(Buffer.byteLength(section("Files Without Inline Diff"), "utf8") < 20 * 1024);
+  assert.match(section("Files Without Inline Diff"), /more files not shown/);
+  assert.ok(Buffer.byteLength(context.content, "utf8") < 200 * 1024);
+});
+
+test("default branch detection compares with origin's branch, not a stale local copy", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('base');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "base"], { cwd });
+  // origin/main moves ahead of the local main, and the feature branch starts from origin/main.
+  run("git", ["checkout", "-b", "upstream-work"], { cwd });
+  fs.writeFileSync(path.join(cwd, "upstream.js"), "export const upstream = true;\n");
+  run("git", ["add", "upstream.js"], { cwd });
+  run("git", ["commit", "-m", "upstream"], { cwd });
+  run("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd });
+  run("git", ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"], { cwd });
+  run("git", ["checkout", "-b", "feature/test"], { cwd });
+  run("git", ["branch", "-D", "upstream-work"], { cwd });
+  fs.writeFileSync(path.join(cwd, "feature.js"), "export const feature = true;\n");
+  run("git", ["add", "feature.js"], { cwd });
+  run("git", ["commit", "-m", "feature"], { cwd });
+
+  const target = resolveReviewTarget(cwd, {});
+  const context = collectReviewContext(cwd, target);
+
+  assert.equal(target.baseRef, "origin/main");
+  assert.deepEqual(context.changedFiles, ["feature.js"]);
 });
 
 test("listRepositoryFiles lists tracked and untracked files but not ignored ones", () => {

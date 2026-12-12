@@ -211,6 +211,26 @@ test("model shortcuts resolve to the first matching agy model", () => {
   assert.equal(resolveModelAlias("claude-sonnet-4-6", models), "claude-sonnet-4-6");
   assert.equal(resolveModelAlias("", models), null);
   assert.throws(() => resolveModelAlias("pro", models.filter((entry) => !entry.slug.includes("pro"))), /No agy model matches "pro"/);
+
+  const gemini4 = parseModelList(
+    [
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+      "gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)",
+      "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+      "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+      "gemini-3.1-pro-high\tGemini 3.1 Pro (High)"
+    ].join("\n")
+  );
+  assert.equal(resolveModelAlias("pro", gemini4), "gemini-4-neon");
+  assert.equal(resolveModelAlias("flash", gemini4), "gemini-4-hydrogen");
+  assert.equal(resolveModelAlias("neon", gemini4), "gemini-4-neon");
+  assert.equal(resolveModelAlias("Hydrogen", gemini4), "gemini-4-hydrogen");
+  assert.equal(resolveModelAlias("carbon", gemini4), "gemini-4-carbon");
+  // A plan without Neon falls back to Carbon, then to the older Pro models.
+  assert.equal(resolveModelAlias("pro", gemini4.filter((entry) => !entry.slug.includes("neon"))), "gemini-4-carbon");
+  assert.equal(resolveModelAlias("pro", gemini4.filter((entry) => !entry.slug.startsWith("gemini-4"))), "gemini-3.1-pro");
+  assert.throws(() => resolveModelAlias("argon", gemini4), /No agy model matches "argon"/);
 });
 
 test("describeSandbox defaults on for macOS and Linux and honors the repository toggle", () => {

@@ -18,6 +18,7 @@ import {
   findRiskyAllowRules,
   getAgyAuthStatus,
   getAgyAvailability,
+  isModelShortcut,
   listAgyModels,
   parseStructuredOutput,
   readOutputSchema,
@@ -144,7 +145,7 @@ function normalizeRequestedModel(cwd, model) {
     return null;
   }
   const normalized = String(model).trim();
-  if (normalized.toLowerCase() !== "pro" && normalized.toLowerCase() !== "flash") {
+  if (!isModelShortcut(normalized)) {
     return normalized;
   }
   return resolveModelAlias(normalized, listAgyModels(cwd));

@@ -339,25 +339,47 @@ function baseModelName(slug) {
   return slug.replace(/-(low|medium|high|xhigh|max)$/i, "");
 }
 
+// Model families each shortcut prefers, best first. Gemini 4 models have code names instead of
+// "pro" and "flash" in their slugs (gemini-4-neon-high, gemini-4-hydrogen-high), so the
+// shortcuts look for them before the older names.
+const MODEL_SHORTCUTS = Object.freeze({
+  pro: ["neon", "carbon", "argon", "pro"],
+  flash: ["hydrogen", "flash"],
+  neon: ["neon"],
+  hydrogen: ["hydrogen"],
+  carbon: ["carbon"],
+  argon: ["argon"]
+});
+
+export const MODEL_SHORTCUT_NAMES = Object.freeze(Object.keys(MODEL_SHORTCUTS));
+
+export function isModelShortcut(model) {
+  return Object.hasOwn(MODEL_SHORTCUTS, String(model ?? "").trim().toLowerCase());
+}
+
 /**
- * Resolves the plugin's `pro` and `flash` shortcuts to the first matching model in `agy models`,
- * which lists newer models first.
- * Any other value is passed through unchanged.
+ * Resolves the plugin's model shortcuts to a model in `agy models`: `pro` to the first Gemini 4
+ * Neon, Carbon, or Argon model and otherwise the first Pro model, `flash` to the first Gemini 4
+ * Hydrogen model and otherwise the first Flash model, and `neon`, `hydrogen`, `carbon`, and
+ * `argon` to that family. `agy models` lists newer models first, and only models the account can
+ * use. Any other value is passed through unchanged.
  */
 export function resolveModelAlias(model, models) {
   const requested = String(model ?? "").trim();
   if (!requested) {
     return null;
   }
-  const alias = requested.toLowerCase();
-  if (alias !== "pro" && alias !== "flash") {
+  const families = MODEL_SHORTCUTS[requested.toLowerCase()];
+  if (!families) {
     return requested;
   }
-  const match = models.find((entry) => entry.slug.toLowerCase().includes(`-${alias}`));
-  if (!match) {
-    throw new Error(`No agy model matches "${requested}". Run \`agy models\` to list the models your account can use.`);
+  for (const family of families) {
+    const match = models.find((entry) => entry.slug.toLowerCase().includes(`-${family}`));
+    if (match) {
+      return baseModelName(match.slug);
+    }
   }
-  return baseModelName(match.slug);
+  throw new Error(`No agy model matches "${requested}". Run \`agy models\` to list the models your account can use.`);
 }
 
 function stripAnsi(text) {

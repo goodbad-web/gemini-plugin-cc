@@ -6,7 +6,9 @@
  * to stdin as a stream-json user message and the CLI streams NDJSON events back.
  *
  * Read-only runs omit --dangerously-skip-permissions, so headless agy auto-denies every tool
- * that needs approval (file edits, shell commands) and reports it in `denied_actions`.
+ * that needs approval (file edits, shell commands) and reports it in `denied_actions`. agy 1.5.7
+ * and later default to an Auto mode that approves workspace edits and vetted commands without
+ * asking, so read-only runs also pass READ_ONLY_SETTINGS when agy offers `--settings`.
  * Write-capable runs pass --dangerously-skip-permissions. Both kinds of run also get the
  * plugin's tool guard (see agy-guard.mjs), which agy consults before its own checks.
  *
@@ -73,6 +75,16 @@ const REQUIRED_HELP_FLAGS = [
   "--print-timeout",
   "--disable-slash-commands"
 ];
+// Session settings for read-only runs on an agy with `--settings` (1.4.10 and later): no agent
+// mode, so 1.5.7's default Auto mode cannot approve edits or commands; tools ask for review, which
+// headless agy denies; no access outside the workspace even if the user's settings allow it; and
+// writes and commands always ask, even where an account's policy would allow workspace writes.
+export const READ_ONLY_SETTINGS = Object.freeze({
+  agentMode: "",
+  allowNonWorkspaceAccess: false,
+  toolPermission: "request-review",
+  permissions: { allow: [], ask: ["write_file(*)", "command(*)"] }
+});
 const MAX_STDERR_CHARS = 64 * 1024;
 const MAX_NON_JSON_LINES = 40;
 const TERMINATE_GRACE_MS = 2000;
@@ -207,7 +219,13 @@ export function getAgyAvailability(cwd, options = {}) {
         detail: `agy ${version}; missing ${missingFlags.join(", ")}. Update it with \`agy update\`.`
       };
     } else {
-      result = { available: true, version, path: binary, detail: `agy ${version} at ${binary}` };
+      result = {
+        available: true,
+        version,
+        path: binary,
+        supportsSettings: /(^|\s)--settings\b/m.test(helpText),
+        detail: `agy ${version} at ${binary}`
+      };
     }
   }
 
@@ -295,6 +313,8 @@ export function buildAgyArgs(options = {}) {
     if (options.sandbox) {
       args.push("--sandbox");
     }
+  } else if (options.readOnlySettings) {
+    args.push("--settings", JSON.stringify(READ_ONLY_SETTINGS));
   }
   if (options.model) {
     args.push("--model", String(options.model));
@@ -374,12 +394,50 @@ export function resolveModelAlias(model, models) {
     return requested;
   }
   for (const family of families) {
-    const match = models.find((entry) => entry.slug.toLowerCase().includes(`-${family}`));
+    // Slugs do not always carry the family name (an Argon preview was gemini-launch-candidate-high),
+    // so the display name counts too.
+    const word = new RegExp(`\\b${family}\\b`, "i");
+    const match = models.find((entry) => entry.slug.toLowerCase().includes(`-${family}`) || word.test(entry.name ?? ""));
     if (match) {
       return baseModelName(match.slug);
     }
   }
   throw new Error(`No agy model matches "${requested}". Run \`agy models\` to list the models your account can use.`);
+}
+
+const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Fits a requested effort to the efforts `agy models` lists for a model, such as
+ * gemini-4-neon-low ... gemini-4-neon-xhigh. Models differ: Gemini 4 Neon has no `max`, and
+ * Carbon or the Flash models have no `xhigh`. agy rejects an effort the model lacks, so this
+ * picks the highest listed effort at or below the request, or the lowest listed one.
+ * Returns the effort unchanged when the list says nothing about the model.
+ * @returns {{ effort: string | null, note: string | null }}
+ */
+export function fitEffortToModel(model, effort, models) {
+  if (!model || !effort) {
+    return { effort: effort ?? null, note: null };
+  }
+  const base = baseModelName(String(model)).toLowerCase();
+  const listed = new Set();
+  for (const entry of models ?? []) {
+    const match = /^(.*)-(low|medium|high|xhigh|max)$/i.exec(entry.slug);
+    if (match && match[1].toLowerCase() === base) {
+      listed.add(match[2].toLowerCase());
+    }
+  }
+  const requested = String(effort).toLowerCase();
+  if (listed.size === 0 || listed.has(requested)) {
+    return { effort, note: null };
+  }
+  const available = EFFORT_ORDER.filter((level) => listed.has(level));
+  const rank = EFFORT_ORDER.indexOf(requested);
+  const fitted = [...available].reverse().find((level) => EFFORT_ORDER.indexOf(level) <= rank) ?? available[0];
+  return {
+    effort: fitted,
+    note: `${model} does not offer --effort ${requested} (it offers ${available.join(", ")}), so this run used --effort ${fitted}.`
+  };
 }
 
 function stripAnsi(text) {
@@ -627,13 +685,15 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
         "agy did not load the plugin's tool guard, so the run was stopped at Gemini's first tool call. Run `/gemini:setup` to check the guard; if agy was just updated, update the plugin or report the agy version at https://github.com/azixxxxx/gemini-plugin-cc/issues."
     };
   }
-  if (timedOut) {
+  const status = result?.status ?? null;
+  // agy 1.5.5 and later can take up to 30 seconds to exit after a finished reply; a reply that
+  // arrived before the time limit is not a timeout.
+  if (timedOut && !(status === "SUCCESS" && finalMessage)) {
     return { kind: "timeout", message: "Gemini did not finish before the time limit and was stopped." };
   }
 
-  const status = result?.status ?? null;
   const resultError = typeof result?.error === "string" ? result.error.trim() : "";
-  if (exitCode === 0 && status === "SUCCESS") {
+  if ((exitCode === 0 || timedOut) && status === "SUCCESS") {
     if (!finalMessage && deniedActions.length > 0) {
       const denied = describeDenied(deniedActions);
       return write
@@ -649,6 +709,19 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
   const diagnostics = [resultError, stderr, ...nonJsonLines].join("\n");
   if (signal || status === "CANCELED" || status === "INTERRUPTED") {
     return { kind: "cancelled", message: `Gemini was stopped${signal ? ` (${signal})` : ""}.` };
+  }
+
+  const unavailableLine = firstLineMatching(
+    diagnostics,
+    /not recognized as a known model|is no longer available|does not have access to (?:the )?model|not supported in the selected location|model .*not (?:found|available)/i
+  );
+  if (unavailableLine && !/invalid model selection/i.test(unavailableLine)) {
+    // agy 1.5 rejections can end with the models the account can use.
+    const availableModels = firstLineMatching(diagnostics, /^Available models:/i);
+    return {
+      kind: "model",
+      message: `agy cannot use this model: ${shorten(unavailableLine.replace(/^(?:error:\s*)/i, ""), 240)}${availableModels ? ` ${shorten(availableModels, 400)}` : ""} Run \`agy models\` to list the models this account can use, or try \`--model pro\` or \`--model flash\`.`
+    };
   }
 
   const modelLine = firstLineMatching(diagnostics, /invalid model selection/i);
@@ -684,6 +757,22 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
       kind: "account-config",
       hint: "In agy, run `/logout` and `/login` with a personal Google account, or enable the API in that Google Cloud project.",
       message: `agy is signed in with a Google Cloud project that cannot run Gemini: ${shorten(projectLine, 240)} In agy, run \`/logout\` and \`/login\` with a personal Google account, or enable the API in that project.`
+    };
+  }
+
+  const termsLine = firstLineMatching(diagnostics, /violation of (?:the )?Terms of Service|terms of service violation/i);
+  if (termsLine) {
+    return {
+      kind: "account-config",
+      message: `Antigravity refused this account: ${shorten(termsLine.replace(/^(error:\s*)/i, ""), 240)} Check the account's standing with Google, or sign in to agy with another account.`
+    };
+  }
+
+  const billingLine = firstLineMatching(diagnostics, /prepaid balance is insufficient|spend(?:ing)? cap|MONETIZATION_DENIED|out of credits|insufficient credits/i);
+  if (billingLine) {
+    return {
+      kind: "quota",
+      message: `Gemini cannot run because of the account's billing: ${shorten(billingLine, 240)} Add balance or credits, raise the spending cap, or sign in to agy with another account.`
     };
   }
 
@@ -785,6 +874,7 @@ export async function runAgyTurn(cwd, options = {}) {
     effort: options.effort ?? null,
     resumeConversationId: options.resumeConversationId ?? null,
     jsonSchemaPath: options.jsonSchemaPath ?? null,
+    readOnlySettings: !write && Boolean(availability.supportsSettings),
     addDirs: guard ? [guard.directory] : []
   });
 

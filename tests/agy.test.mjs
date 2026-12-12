@@ -20,6 +20,7 @@ import {
   parseAgyVersion,
   parseModelList,
   parseStructuredOutput,
+  fitEffortToModel,
   resolveAgyBinary,
   resolveModelAlias,
   runAgyTurn,
@@ -153,6 +154,41 @@ test("parseStructuredOutput prefers agy's structured output over the text", () =
   const missing = parseStructuredOutput("", { structuredOutput: null, failureMessage: "agy failed" });
   assert.equal(missing.parsed, null);
   assert.equal(missing.parseError, "agy failed");
+});
+
+test("fitEffortToModel keeps listed efforts and steps down to the nearest one", () => {
+  const models = parseModelList(
+    ["gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)", "gemini-4-neon-high\tGemini 4 Neon (High)", "gemini-4-neon-low\tGemini 4 Neon (Low)", "gemini-4-carbon-high\tGemini 4 Carbon (High)"].join("\n")
+  );
+  assert.deepEqual(fitEffortToModel("gemini-4-neon", "high", models), { effort: "high", note: null });
+  assert.equal(fitEffortToModel("gemini-4-neon", "max", models).effort, "xhigh");
+  assert.equal(fitEffortToModel("gemini-4-neon", "medium", models).effort, "low");
+  assert.equal(fitEffortToModel("gemini-4-carbon", "low", models).effort, "high");
+  assert.equal(fitEffortToModel("gemini-4-carbon-high", "xhigh", models).effort, "high");
+  // Nothing listed for the model: pass the effort through and let agy decide.
+  assert.deepEqual(fitEffortToModel("custom-model", "max", models), { effort: "max", note: null });
+  assert.deepEqual(fitEffortToModel(null, "max", models), { effort: "max", note: null });
+});
+
+test("classifyRunError explains agy 1.5 model, billing, and terms errors", () => {
+  const unavailable = classifyRunError({
+    exitCode: 1,
+    stderr: "Error: model gemini-4-neon is no longer available for this account\nAvailable models: Gemini 3.1 Pro (High), Gemini 3.8 Flash (High)"
+  });
+  assert.equal(unavailable.kind, "model");
+  assert.match(unavailable.message, /is no longer available/);
+  assert.match(unavailable.message, /Available models: Gemini 3\.1 Pro \(High\)/);
+
+  const prepaid = classifyRunError({ exitCode: 1, stderr: "Your organization's prepaid balance is insufficient to run this request." });
+  assert.equal(prepaid.kind, "quota");
+  assert.match(prepaid.message, /billing/);
+
+  const terms = classifyRunError({ exitCode: 1, stderr: "403: This account was disabled for a violation of Terms of Service." });
+  assert.equal(terms.kind, "account-config");
+
+  // A reply that arrived before the time limit is not a timeout.
+  assert.equal(classifyRunError({ exitCode: null, signal: "SIGTERM", timedOut: true, result: { status: "SUCCESS" }, finalMessage: "done" }), null);
+  assert.equal(classifyRunError({ exitCode: null, signal: "SIGTERM", timedOut: true, result: null }).kind, "timeout");
 });
 
 test("parseStructuredOutput never takes a verdict from a failed run", () => {

@@ -16,6 +16,7 @@ import {
   describeWeb,
   ensureAgyAvailable,
   findRiskyAllowRules,
+  fitEffortToModel,
   getAgyAuthStatus,
   getAgyAvailability,
   isModelShortcut,
@@ -149,6 +150,24 @@ function normalizeRequestedModel(cwd, model) {
     return normalized;
   }
   return resolveModelAlias(normalized, listAgyModels(cwd));
+}
+
+/**
+ * Fits `--effort` to what the chosen model offers, as `agy models` lists it, and returns a note
+ * for the run's output when it had to change.
+ */
+function fitRequestedEffort(cwd, model, effort) {
+  if (!model || !effort) {
+    return { effort, notes: [] };
+  }
+  let models = [];
+  try {
+    models = listAgyModels(cwd);
+  } catch {
+    models = [];
+  }
+  const fitted = fitEffortToModel(model, effort, models);
+  return { effort: fitted.effort, notes: fitted.note ? [fitted.note] : [] };
 }
 
 function normalizeReasoningEffort(effort) {
@@ -331,6 +350,12 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     } catch {
       models = [];
     }
+  }
+
+  if (models.length > 0 && !models.some((slug) => /^gemini-4-/i.test(slug))) {
+    warnings.push(
+      "agy lists no Gemini 4 model (such as Neon or Hydrogen) for this account, so `--model pro` and `--model flash` use older Pro and Flash models. Gemini 4 needs a recent agy (`agy update`) and an account or plan that offers it."
+    );
   }
 
   const nextSteps = [];
@@ -536,6 +561,7 @@ async function executeReviewRun(request) {
       onProgress: request.onProgress
     })
   );
+  result.warnings = [...(request.notes ?? []), ...(result.warnings ?? [])];
   const parsed = parseStructuredOutput(result.finalMessage, {
     structuredOutput: result.status === 0 ? result.structuredOutput : null,
     status: result.status,
@@ -631,6 +657,7 @@ async function executeTaskRun(request) {
       onProgress: request.onProgress
     });
   const result = write ? await runWriteGuarded(workspaceRoot, run) : await runReadOnlyGuarded(workspaceRoot, run);
+  result.warnings = [...(request.notes ?? []), ...(result.warnings ?? [])];
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.status === 0 ? "" : result.error?.message ?? result.stderr ?? "";
@@ -754,11 +781,12 @@ function buildTaskJob(workspaceRoot, taskMetadata, write) {
   });
 }
 
-function buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, web, resumeLast, jobId }) {
+function buildTaskRequest({ cwd, model, effort, notes = [], prompt, write, sandbox, web, resumeLast, jobId }) {
   return {
     cwd,
     model,
     effort,
+    notes,
     prompt,
     write,
     sandbox,
@@ -1009,6 +1037,7 @@ async function handleReviewCommand(argv, config) {
 
   config.validateRequest?.(target, focusText);
   const model = normalizeRequestedModel(cwd, options.model);
+  const fitted = fitRequestedEffort(cwd, model, effort);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
     prefix: "review",
@@ -1027,7 +1056,8 @@ async function handleReviewCommand(argv, config) {
       base: options.base ?? null,
       scope: options.scope ?? null,
       model,
-      effort,
+      effort: fitted.effort,
+      notes: fitted.notes,
       focusText,
       reviewName: config.reviewName
     },
@@ -1057,6 +1087,7 @@ async function handleTask(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const model = normalizeRequestedModel(cwd, options.model);
+  const fitted = fitRequestedEffort(cwd, model, effort);
   const prompt = readTaskPrompt(cwd, options, positionals);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -1080,7 +1111,8 @@ async function handleTask(argv) {
     const request = buildTaskRequest({
       cwd,
       model,
-      effort,
+      effort: fitted.effort,
+      notes: fitted.notes,
       prompt,
       write,
       sandbox,
@@ -1102,7 +1134,7 @@ async function handleTask(argv) {
   await runForegroundJob(
     cwd,
     job,
-    buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
+    buildTaskRequest({ cwd, model, effort: fitted.effort, notes: fitted.notes, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
     executeTaskRun,
     { json: options.json, inProcess: options["in-process"], waitBudgetMs }
   );

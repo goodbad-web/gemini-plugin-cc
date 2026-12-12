@@ -114,7 +114,9 @@ test("setup reports ready when agy answers the sign-in check", () => {
   assert.equal(payload.guard.enabled, GUARDED);
   assert.equal(payload.guard.loaded, GUARDED ? true : null);
   assert.deepEqual(payload.models, ["gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.1-pro-high", "claude-sonnet-4-6"]);
-  assert.deepEqual(payload.warnings, []);
+  // The default fake agy is 1.3.5 without Gemini 4 models.
+  assert.equal(payload.warnings.length, 1);
+  assert.match(payload.warnings[0], /agy lists no Gemini 4 model/);
   const rendered = companion(["setup"], { cwd: ROOT, env }).stdout;
   assert.match(rendered, /- models: gemini-3\.8-flash-high, gemini-3\.8-flash-low, gemini-3\.1-pro-high, claude-sonnet-4-6/);
   if (GUARDED) {
@@ -505,6 +507,55 @@ test("--help prints usage instead of running the command", async () => {
   assert.equal(companion(["cancel", launched.jobId], { cwd: repo, env }).status, 0);
 });
 
+test("Gemini 4: shortcuts pick Neon and Hydrogen, and efforts fit what the model offers", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("gemini-4");
+
+  const setup = JSON.parse(companion(["setup", "--json"], { cwd: ROOT, env }).stdout);
+  assert.equal(setup.ready, true);
+  assert.ok(setup.models.includes("gemini-4-neon-high"));
+  assert.ok(!setup.warnings.some((warning) => /no Gemini 4 model/.test(warning)));
+
+  const pro = companion(["task", "--model", "pro", "--effort", "max", "explain the build"], { cwd: repo, env });
+  assert.equal(pro.status, 0, pro.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-4-neon");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "xhigh");
+  assert.match(pro.stdout, /gemini-4-neon does not offer --effort max \(it offers low, medium, high, xhigh\), so this run used --effort xhigh\./);
+
+  const carbon = companion(["review", "--model", "carbon", "--effort", "xhigh"], { cwd: repo, env });
+  assert.equal(carbon.status, 0, carbon.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-4-carbon");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "high");
+
+  const flash = companion(["task", "--model", "flash", "--effort", "low", "summarize"], { cwd: repo, env });
+  assert.equal(flash.status, 0, flash.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-4-hydrogen");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "low");
+  assert.doesNotMatch(flash.stdout, /does not offer/);
+});
+
+test("on an agy with --settings, read-only runs turn off Auto mode and write runs do not", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("gemini-4");
+
+  assert.equal(companion(["review"], { cwd: repo, env }).status, 0);
+  const readOnly = lastInvocation(binDir).args;
+  assert.deepEqual(JSON.parse(flagValue(readOnly, "--settings")), {
+    agentMode: "",
+    allowNonWorkspaceAccess: false,
+    toolPermission: "request-review",
+    permissions: { allow: [], ask: ["write_file(*)", "command(*)"] }
+  });
+
+  assert.equal(companion(["task", "--write", "fix it"], { cwd: repo, env }).status, 0);
+  assert.equal(lastInvocation(binDir).args.includes("--settings"), false);
+
+  // agy 1.3.5 has no --settings, so nothing is passed there.
+  const old = setupFake();
+  assert.equal(companion(["review"], { cwd: repo, env: old.env }).status, 0);
+  assert.equal(lastInvocation(old.binDir).args.includes("--settings"), false);
+});
+
 test("task validates --effort and passes concrete models through", () => {
   const repo = makeRepo();
   const { binDir, env } = setupFake();
@@ -881,9 +932,8 @@ test("session end stops running jobs of the ending session, drops their records,
   });
 
   const stateFile = path.join(resolveStateDir(repo), "state.json");
-  const before = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-  before.jobs.push({ id: "task-finished", status: "completed", sessionId: "ending-session", jobClass: "task", threadId: "conv-1" });
-  fs.writeFileSync(stateFile, JSON.stringify(before));
+  // Through the state lock: the running worker updates the same file.
+  upsertJob(repo, { id: "task-finished", status: "completed", sessionId: "ending-session", jobClass: "task", threadId: "conv-1" });
 
   const ended = run("node", [SESSION_HOOK, "SessionEnd"], {
     cwd: repo,

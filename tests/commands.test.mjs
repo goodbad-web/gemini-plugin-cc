@@ -29,7 +29,7 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /```bash/);
   assert.match(source, /```typescript/);
   assert.match(source, /review "\$ARGUMENTS"/);
-  assert.match(source, /\[--scope auto\|working-tree\|branch\] \[--model <agy-model\|pro\|flash>\] \[--effort <low\|medium\|high\|xhigh\|max>\]'/);
+  assert.match(source, /\[--scope auto\|working-tree\|branch\] \[--model <agy-model\|pro\|flash\|neon\|hydrogen>\] \[--effort <low\|medium\|high\|xhigh\|max>\]'/);
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Gemini review"/);
@@ -60,7 +60,7 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /Gemini runs read-only/i);
   assert.match(source, /return Gemini's output verbatim to the user/i);
   assert.match(source, /adversarial-review "\$ARGUMENTS"/);
-  assert.match(source, /\[--model <agy-model\|pro\|flash>\] \[--effort <low\|medium\|high\|xhigh\|max>\] \[focus \.\.\.\]/);
+  assert.match(source, /\[--model <agy-model\|pro\|flash\|neon\|hydrogen>\] \[--effort <low\|medium\|high\|xhigh\|max>\] \[focus \.\.\.\]/);
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" adversarial-review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Gemini adversarial review"/);
@@ -101,7 +101,7 @@ test("rescue command absorbs continue semantics and routes through the Gemini su
   assert.doesNotMatch(rescue, /^context:\s*fork\b/m);
   assert.match(rescue, /--background\|--wait/);
   assert.match(rescue, /--resume\|--fresh/);
-  assert.match(rescue, /--model <agy-model\|pro\|flash>/);
+  assert.match(rescue, /--model <agy-model\|pro\|flash\|neon\|hydrogen>/);
   assert.match(rescue, /--effort <low\|medium\|high\|xhigh\|max>/);
   assert.match(rescue, /task-resume-candidate --json/);
   assert.match(rescue, /Continue current Gemini session/);

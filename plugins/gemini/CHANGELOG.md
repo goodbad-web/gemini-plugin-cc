@@ -18,6 +18,15 @@ Fixes and changes taken from open pull requests of OpenAI's codex-plugin-cc, ada
 - Branch reviews without `--base` compare with `origin/<default branch>` when `origin/HEAD` is set, instead of a local branch of the same name that may be missing or behind (upstream #658).
 - Command text no longer names the `BashOutput` tool, and the review-handling rule is worded without capitals (upstream #799).
 
+Gemini 4 and agy 1.5:
+
+- `--model pro` picks Gemini 4 Neon, then Carbon or Argon, before older Pro models, and `--model flash` picks Gemini 4 Hydrogen before older Flash models. Gemini 4 slugs carry these code names instead of "pro" and "flash", so the shortcuts skipped them before. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that model, and the shortcuts match display names as well as slugs.
+- `--effort` is fitted to the efforts `agy models` lists for the chosen model, for example `max` becomes `xhigh` on Neon and `xhigh` becomes `high` on Carbon, and the output says so. Before, agy rejected the run.
+- On an agy that offers `--settings` (1.4.10 and later), read-only runs pass session settings that turn off agy 1.5.7's default Auto mode, which approves workspace edits and vetted commands without asking. The tool guard still blocks them first; this is a second barrier.
+- New agy error messages are explained: a model the account cannot use (with the models agy lists), insufficient prepaid balance or credits, and Terms of Service refusals. A reply that arrived before a time limit no longer counts as a timeout when agy is slow to exit.
+- `/gemini:setup` warns when agy lists no Gemini 4 model for the account.
+- Behavior on agy 1.5 is not verified yet: setup still marks versions other than 1.3.5 as unverified until `npm run test:live` passes on them.
+
 ## 1.1.1
 
 - SessionStart compares each export with the last export of that variable in `CLAUDE_ENV_FILE`, because that is the one Bash uses. Before, a value that changed and then changed back stayed at the middle value. The hook still only appends, so lines that other plugins' hooks wrote to the same file stay.

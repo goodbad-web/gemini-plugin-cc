@@ -1,6 +1,6 @@
 ---
 description: Run a Gemini code review against local git state
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash>] [--effort <low|medium|high|xhigh|max>]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---

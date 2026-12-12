@@ -154,8 +154,8 @@ Ask Gemini to redesign the database connection to be more resilient.
 
 **Notes:**
 
-- If you do not pass `--model`, agy uses its default model. `--model flash` and `--model pro` pick the first Flash or Pro model in the order `agy models` lists them for your account; any other name goes to agy unchanged. Your account may not offer a Pro model at all.
-- `--effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`, but each model supports only some of them: Gemini 3.8 Flash accepts `low`, `medium`, and `high`, and the Claude models agy offers accept no `--effort` at all. A model name that already ends in an effort, such as `gemini-3.8-flash-low`, cannot be combined with `--effort`.
+- If you do not pass `--model`, agy uses its default model. `--model pro` picks Gemini 4 Neon, then Carbon or Argon, then the newest older Pro model that `agy models` lists for your account; `--model flash` picks Gemini 4 Hydrogen, then the newest older Flash model. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that Gemini 4 model. Any other name goes to agy unchanged. Your account may not offer every model.
+- `--effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`, but each model supports only some of them: Gemini 4 Neon goes up to `xhigh`, Gemini 3.8 Flash accepts `low`, `medium`, and `high`, and the Claude models agy offers accept no `--effort` at all. When `agy models` lists the efforts of the model you picked, the plugin uses the nearest one it offers, at or below the one you asked for, and says so in the output. A model name that already ends in an effort, such as `gemini-3.8-flash-low`, cannot be combined with `--effort`.
 - Follow-up rescue requests can continue the latest Gemini conversation in the repository.
 
 ### `/gemini:status`
@@ -359,7 +359,7 @@ The prompt the plugin builds, which for reviews includes the diff, the content o
 
 ### Which models can I use?
 
-Any model `agy models` lists for your account. `--model flash` and `--model pro` are shortcuts for the first matching Gemini model; other names go to agy unchanged. `--effort` sets the reasoning effort the model supports.
+Any model `agy models` lists for your account, including Gemini 4 Neon and Hydrogen when your agy and plan offer them. `--model pro` and `--model flash` are shortcuts that prefer Gemini 4 Neon and Hydrogen and fall back to older Pro and Flash models; `neon`, `hydrogen`, `carbon`, and `argon` pick a Gemini 4 model directly. Other names go to agy unchanged. `--effort` sets the reasoning effort the model supports.
 
 
 ### Do I need a separate account for this plugin?
@@ -368,7 +368,7 @@ No. The plugin uses the agy sign-in on this machine. If `agy` works in your term
 
 ### Will it use my agy configuration?
 
-Yes. `~/.gemini/antigravity-cli/settings.json` applies, including permission rules and the default model, and so do your agy plugins, MCP servers, rules, and hooks. Your allow rules cannot widen read-only runs, because the guard's hook runs before agy's permission checks.
+Yes. `~/.gemini/antigravity-cli/settings.json` applies, including permission rules and the default model, and so do your agy plugins, MCP servers, rules, and hooks. Your allow rules cannot widen read-only runs, because the guard's hook runs before agy's permission checks. On an agy that offers `--settings`, read-only runs also pass session settings that turn off agy 1.5's default Auto mode, which would otherwise approve workspace edits and vetted commands without asking.
 
 ### Why do I see "Reply with exactly the word OK" conversations in agy?
 
@@ -416,6 +416,8 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `Antigravity refused this account` | Antigravity is not available for that account or location. Sign in with another account or from a supported location. |
 | `Gemini hit a usage limit: Individual quota reached ... Resets in ...` | agy counts quota per model. Pick another model from `agy models` with `--model`, or wait for the reset. |
 | `agy rejected the model or effort` | The model name is unknown, or the model does not support that `--effort`. `/gemini:setup` lists your models. |
+| `agy cannot use this model` | Your account or plan does not offer the model, for example Gemini 4 on a plan without it. The message lists the models agy offers when agy names them; `--model pro` and `--model flash` fall back to them. |
+| `agy lists no Gemini 4 model` (from `/gemini:setup`) | Update agy with `agy update`. If Gemini 4 still does not appear, your account or plan does not offer it. |
 | `agy did not load the plugin's tool guard` | The installed agy no longer loads the guard. Update the plugin, and report your agy version if that does not help. |
 | `shell command(s) failed with "Operation not permitted"` | agy's sandbox keeps commands from writing to the repository. Run `/gemini:setup --disable-sandbox` if Gemini needs to build or install. |
 | `Gemini did not return valid structured JSON` | The review model answered in prose. Rerun the review, or pick another model with `--model`. |

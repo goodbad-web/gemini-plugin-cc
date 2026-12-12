@@ -38,7 +38,7 @@ GEMINI_TASK
 - Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`. This subagent only forwards to `task`.
 - Leave `--effort` unset unless the user explicitly requests a specific reasoning effort.
 - Leave model unset by default. Only add `--model` when the user explicitly asks for a specific model.
-- If the user asks for `pro` or `flash`, pass it through with `--model`; the companion maps it to the first matching model in `agy models`.
+- If the user asks for `pro`, `flash`, `neon`, `hydrogen`, `carbon`, or `argon`, pass it through with `--model`; the companion maps it to a model from `agy models` (`pro` prefers Gemini 4 Neon, `flash` prefers Gemini 4 Hydrogen).
 - If the user asks for a concrete agy model name such as `gemini-3.1-pro-high`, pass it through with `--model`.
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.
 - Add `--write` only when the forwarded request contains `--write`, or the user explicitly asked Gemini to change files. Everything else, including any delegation Claude starts on its own initiative, runs read-only.

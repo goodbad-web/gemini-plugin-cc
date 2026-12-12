@@ -1,6 +1,6 @@
 ---
 description: Delegate investigation, an explicit fix request, or follow-up rescue work to the Gemini rescue subagent
-argument-hint: "[--background|--wait] [--resume|--fresh] [--model <agy-model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [what Gemini should investigate, solve, or continue]"
+argument-hint: "[--background|--wait] [--resume|--fresh] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>] [what Gemini should investigate, solve, or continue]"
 allowed-tools: Bash(node:*), AskUserQuestion, Agent
 ---
 
@@ -45,7 +45,7 @@ Operating rules:
 - If the subagent returns nothing because its `Bash` call was killed, tell the user that `/gemini:status` shows whether the task is still running. A write run stops when its command is killed, so Gemini does not keep editing unseen; a read-only run keeps going and keeps its result.
 - Do not paraphrase, summarize, rewrite, or add commentary before or after it.
 - Do not ask the subagent to inspect files, monitor progress, poll `/gemini:status`, fetch `/gemini:result`, call `/gemini:cancel`, summarize output, or do follow-up work of its own.
-- Leave the model unset unless the user explicitly asks for one. The plugin resolves `pro` and `flash` to the first matching model in `agy models`; any other value is passed to agy unchanged.
+- Leave the model unset unless the user explicitly asks for one. The plugin resolves `pro` to Gemini 4 Neon (or the newest Pro model) and `flash` to Gemini 4 Hydrogen (or the newest Flash model) from `agy models`, and `neon`, `hydrogen`, `carbon`, and `argon` to that Gemini 4 model; any other value is passed to agy unchanged.
 - Leave `--effort` unset unless the user explicitly asks for a specific reasoning effort.
 - Leave `--resume` and `--fresh` in the forwarded request. The subagent handles that routing when it builds the `task` command.
 - If the helper reports that Gemini is missing or not signed in, stop and tell the user to run `/gemini:setup`.

@@ -4,6 +4,18 @@ import process from "node:process";
 
 import { writeExecutable } from "./helpers.mjs";
 
+// What agy 1.5 lists for an account with Gemini 4, newest first, one line per effort.
+export const FAKE_GEMINI_4_MODELS = [
+  ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
+  ["gemini-4-neon-high", "Gemini 4 Neon (High)"],
+  ["gemini-4-neon-medium", "Gemini 4 Neon (Medium)"],
+  ["gemini-4-neon-low", "Gemini 4 Neon (Low)"],
+  ["gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)"],
+  ["gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"],
+  ["gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)"],
+  ["gemini-4-carbon-high", "Gemini 4 Carbon (High)"]
+];
+
 export const FAKE_MODELS = [
   ["gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"],
   ["gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)"],
@@ -43,6 +55,7 @@ export const FAKE_MODELS = [
  * - "web-fetch": fetches a URL with read_url_content.
  * - "partial-json-error": starts a JSON answer, then fails the turn.
  * - "delayed": waits two seconds before it answers like "ok".
+ * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
  */
 export function installFakeAgy(binDir, behavior = "ok") {
   const statePath = path.join(binDir, "fake-agy-state.json");
@@ -54,7 +67,7 @@ const { execFileSync } = require("node:child_process");
 
 const STATE_PATH = ${JSON.stringify(statePath)};
 const BEHAVIOR = ${JSON.stringify(behavior)};
-const MODELS = ${JSON.stringify(FAKE_MODELS)};
+const MODELS = ${JSON.stringify(behavior === "gemini-4" ? [...FAKE_GEMINI_4_MODELS, ...FAKE_MODELS] : FAKE_MODELS)};
 
 function loadState() {
   if (!fs.existsSync(STATE_PATH)) {
@@ -88,7 +101,7 @@ function flagValue(args, name) {
 const args = process.argv.slice(2);
 
 if (args.includes("--version")) {
-  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : "1.3.5\\n");
+  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : BEHAVIOR === "gemini-4" ? "1.5.24\\n" : "1.3.5\\n");
   process.exit(0);
 }
 
@@ -96,6 +109,9 @@ if (args.includes("--help")) {
   const flags = ["--continue", "--conversation", "--dangerously-skip-permissions", "--disable-slash-commands", "--effort", "--input-format", "--model", "--output-format", "--print", "--print-timeout", "--sandbox"];
   if (BEHAVIOR !== "old-version") {
     flags.push("--add-dir", "--json-schema");
+  }
+  if (BEHAVIOR === "gemini-4") {
+    flags.push("--settings", "--resume");
   }
   process.stdout.write("Usage of agy:\\n" + flags.map((flag) => "  " + flag + "   description").join("\\n") + "\\n");
   process.exit(0);

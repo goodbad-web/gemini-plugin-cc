@@ -553,7 +553,7 @@ export function snapshotWorkingTree(cwd) {
     return null;
   }
   const root = top.stdout.trim();
-  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { maxBuffer: SNAPSHOT_MAX_BYTES });
+  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], { maxBuffer: SNAPSHOT_MAX_BYTES });
   const unstaged = git(root, ["diff", ...DIFF_ARGS, "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
   const staged = git(root, ["diff", "--cached", ...DIFF_ARGS, "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
   if ([status, unstaged, staged].some((result) => result.error)) {
@@ -592,7 +592,7 @@ export function snapshotChangedPaths(cwd) {
     return null;
   }
   const root = top.stdout.trim();
-  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"], { maxBuffer: SNAPSHOT_MAX_BYTES });
+  const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], { maxBuffer: SNAPSHOT_MAX_BYTES });
   if (status.error || status.status !== 0) {
     return null;
   }
@@ -605,7 +605,8 @@ export function snapshotChangedPaths(cwd) {
     }
     const code = entry.slice(0, 2);
     const file = entry.slice(3);
-    // Renames and copies carry their source path in the next field.
+    // --no-renames reports a rename as a deletion and an addition, whatever the
+    // user's status.renames setting; copies still carry their source in the next field.
     if (code.includes("R") || code.includes("C")) {
       index += 1;
     }

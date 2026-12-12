@@ -475,7 +475,7 @@ test("describeChangedPaths lists new, edited, re-edited, renamed, and reverted f
   run("git", ["mv", "old-name.js", "new-name.js"], { cwd });
   run("git", ["checkout", "--", "revert.js"], { cwd });
 
-  assert.deepEqual(describeChangedPaths(before, snapshotChangedPaths(cwd)), ["again.js", "edit.js", "new-name.js", "new.js", "revert.js"]);
+  assert.deepEqual(describeChangedPaths(before, snapshotChangedPaths(cwd)), ["again.js", "edit.js", "new-name.js", "new.js", "old-name.js", "revert.js"]);
   assert.deepEqual(describeChangedPaths(before, before), []);
   assert.equal(snapshotChangedPaths(makeTempDir()), null);
 });

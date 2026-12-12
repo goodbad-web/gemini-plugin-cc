@@ -485,6 +485,8 @@ test("--help prints usage instead of running the command", async () => {
 
   const launched = JSON.parse(companion(["task", "--background", "--json", "slow"], { cwd: repo, env }).stdout);
   await waitFor(() => JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+  // The fake agy records its run only after it has read the prompt, which can be after its pid is stored.
+  await waitFor(() => headlessInvocations(binDir).length > 0);
   const invocations = headlessInvocations(binDir).length;
 
   const cancelHelp = companion(["cancel", `${launched.jobId} --help`], { cwd: repo, env });

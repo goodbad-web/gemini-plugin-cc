@@ -38,6 +38,7 @@ test("read-only runs may only list, search, and view files inside the repository
   const guardDir = fs.realpathSync(makeTempDir());
 
   assert.equal(decide("read-only", root, guardDir, "view_file", { AbsolutePath: path.join(root, "src", "app.js") }), null);
+  assert.equal(decide("read-only", root, guardDir, "read_file", { Path: path.join(root, "src", "app.js"), StartLine: 1, EndLine: 800 }), null);
   assert.equal(decide("read-only", root, guardDir, "grep_search", { SearchPath: "src", Query: "TODO" }), null);
   assert.equal(decide("read-only", root, guardDir, "find_by_name", { SearchDirectory: root, Pattern: "*.js" }), null);
   assert.equal(decide("read-only", root, guardDir, "finish"), null);
@@ -46,6 +47,7 @@ test("read-only runs may only list, search, and view files inside the repository
     const decision = decide("read-only", root, guardDir, "view_file", { AbsolutePath: target });
     assert.equal(decision?.decision, "deny", target);
     assert.match(decision.reason, /Reading outside the repository is disabled/);
+    assert.match(decide("read-only", root, guardDir, "read_file", { Path: target })?.reason ?? "", /Reading outside the repository is disabled/, target);
   }
   assert.match(decide("read-only", root, guardDir, "run_command", { CommandLine: "ls" }).reason, /file edits and shell commands are disabled/);
   assert.match(decide("read-only", root, guardDir, "write_to_file", { TargetFile: path.join(root, "a.js") }).reason, /file edits and shell commands are disabled/);
@@ -253,6 +255,24 @@ test("the guard hook command denies, stays silent, and fails closed", skipOnWind
     assert.equal(denials.length, 1);
     assert.equal(denials[0].toolName, "run_command");
     assert.match(denials[0].reason, /blocks `git push`/);
+  } finally {
+    guard.cleanup();
+  }
+});
+
+test("the guard hook waits for a payload that arrives late", skipOnWindows, () => {
+  const root = makeWorkspace();
+  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: root });
+  try {
+    const hooks = JSON.parse(fs.readFileSync(path.join(guard.directory, ".agents", "hooks.json"), "utf8"));
+    const command = hooks[GUARD_HOOK_NAME].PreToolUse[0].hooks[0].command;
+    const payload = JSON.stringify({ toolCall: { name: "view_file", args: { AbsolutePath: path.join(root, "app.js") } } });
+    const output = execFileSync("sh", ["-c", `(sleep 1; printf '%s' "$PAYLOAD") | { ${command}; }`], {
+      env: { ...process.env, PAYLOAD: payload },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"]
+    });
+    assert.equal(output.trim(), "");
   } finally {
     guard.cleanup();
   }

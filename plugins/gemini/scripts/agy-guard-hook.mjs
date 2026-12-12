@@ -3,10 +3,10 @@
 // Usage: node agy-guard-hook.mjs <read-only|write|write-offline> <workspace-root> <guard-dir> [sandbox]
 // Reads the hook payload on stdin and prints a deny decision, or nothing to leave the call to
 // agy. Any failure exits non-zero, and the hook command then prints a deny decision instead.
-import fs from "node:fs";
 import process from "node:process";
 
 import { decideToolCall, GUARD_MODES, recordDenial } from "./lib/agy-guard.mjs";
+import { readStdin } from "./lib/fs.mjs";
 
 const [mode, workspaceRoot, guardDir, sandbox] = process.argv.slice(2);
 if (!GUARD_MODES.includes(mode) || !workspaceRoot || !guardDir) {
@@ -14,7 +14,7 @@ if (!GUARD_MODES.includes(mode) || !workspaceRoot || !guardDir) {
   process.exit(2);
 }
 
-const payload = JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+const payload = JSON.parse((await readStdin()) || "{}");
 const decision = decideToolCall({
   mode,
   workspaceRoot,

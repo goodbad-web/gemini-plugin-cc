@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -1145,4 +1145,16 @@ test("settings made in the main repository apply in its linked worktrees", () =>
   const fromWorktree = JSON.parse(companion(["setup", "--disable-web", "--json"], { cwd: worktree, env }).stdout);
   assert.equal(fromWorktree.reviewGateEnabled, true);
   assert.equal(JSON.parse(companion(["setup", "--json"], { cwd: repo, env }).stdout).web.enabled, false);
+});
+
+test("Claude Code hooks wait for input that arrives late", { skip: process.platform === "win32" }, () => {
+  const cwd = makeTempDir();
+  for (const [script, args] of [[STOP_HOOK, ""], [SESSION_HOOK, "SessionEnd"]]) {
+    const result = spawnSync("sh", ["-c", `(sleep 1; printf '%s' "$PAYLOAD") | "$NODE" "$SCRIPT" ${args}`], {
+      cwd,
+      env: { ...process.env, NODE: process.execPath, SCRIPT: script, PAYLOAD: JSON.stringify({ cwd, session_id: "late" }), CLAUDE_PLUGIN_DATA: makeTempDir() },
+      encoding: "utf8"
+    });
+    assert.equal(result.status, 0, `${path.basename(script)}: ${result.stderr}`);
+  }
 });

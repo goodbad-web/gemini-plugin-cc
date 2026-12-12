@@ -4,6 +4,7 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { terminateAgyProcessTree } from "./lib/agy.mjs";
+import { readStdin } from "./lib/fs.mjs";
 import { terminateProcessTree } from "./lib/process.mjs";
 import { loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
@@ -12,8 +13,8 @@ import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 // In hook processes CLAUDE_PLUGIN_DATA belongs to this plugin.
 process.env[PLUGIN_DATA_ENV] ||= process.env.CLAUDE_PLUGIN_DATA ?? "";
 
-function readHookInput() {
-  const raw = fs.readFileSync(0, "utf8").trim();
+async function readHookInput() {
+  const raw = (await readStdin()).trim();
   if (!raw) {
     return {};
   }
@@ -109,8 +110,8 @@ function handleSessionEnd(input) {
   cleanupSessionJobs(cwd, input.session_id || process.env[SESSION_ID_ENV]);
 }
 
-function main() {
-  const input = readHookInput();
+async function main() {
+  const input = await readHookInput();
   const eventName = process.argv[2] ?? input.hook_event_name ?? "";
 
   if (eventName === "SessionStart") {
@@ -124,7 +125,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
   process.exit(1);

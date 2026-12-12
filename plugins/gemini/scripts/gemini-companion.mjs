@@ -30,7 +30,7 @@ import {
   VERIFIED_AGY_VERSIONS,
   WRITE_TASK_CONSTRAINTS
 } from "./lib/agy.mjs";
-import { describeGuard } from "./lib/agy-guard.mjs";
+import { describeGuard, describeIncompleteRun } from "./lib/agy-guard.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import {
   collectReviewContext,
@@ -567,9 +567,11 @@ async function executeReviewRun(request) {
     status: result.status,
     failureMessage: result.status === 0 ? null : reviewFailureMessage(result)
   });
+  const incomplete = result.status === 0 ? describeIncompleteRun(result.blockedToolCalls) : null;
   const payload = {
     review: reviewName,
     target,
+    incomplete,
     threadId: result.sessionId,
     sandboxed: result.sandboxed,
     context: {
@@ -596,11 +598,13 @@ async function executeReviewRun(request) {
   };
 
   return {
-    exitStatus: result.status,
+    // An incomplete review fails, so its job status and exit code cannot pass for a clean review.
+    exitStatus: incomplete ? 1 : result.status,
     threadId: result.sessionId,
     sandboxed: result.sandboxed,
     payload,
     rendered: renderReviewResult(parsed, {
+      incomplete,
       reviewLabel: reviewName,
       targetLabel: context.target.label,
       warnings: result.warnings,
@@ -609,10 +613,11 @@ async function executeReviewRun(request) {
       failureMessage: result.status === 0 ? null : reviewFailureMessage(result)
     }),
     summary:
-      result.status === 0
+      incomplete ??
+      (result.status === 0
         ? parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`)
-        : firstMeaningfulLine(reviewFailureMessage(result), `${reviewName} failed.`),
-    errorMessage: result.status === 0 ? null : result.error?.message ?? null,
+        : firstMeaningfulLine(reviewFailureMessage(result), `${reviewName} failed.`)),
+    errorMessage: incomplete ?? (result.status === 0 ? null : result.error?.message ?? null),
     jobTitle: `Gemini ${reviewName}`,
     jobClass: "review",
     targetLabel: context.target.label
@@ -661,6 +666,8 @@ async function executeTaskRun(request) {
 
   const rawOutput = typeof result.finalMessage === "string" ? result.finalMessage : "";
   const failureMessage = result.status === 0 ? "" : result.error?.message ?? result.stderr ?? "";
+  // A task may already have changed files and its answer may still help, so it is flagged, not failed.
+  const incomplete = result.status === 0 ? describeIncompleteRun(result.blockedToolCalls) : null;
   const rendered = renderTaskResult(
     {
       rawOutput,
@@ -670,6 +677,7 @@ async function executeTaskRun(request) {
       title: taskMetadata.title,
       jobId: request.jobId ?? null,
       write,
+      incomplete,
       warnings: result.warnings,
       changedFiles: result.changedFiles,
       blockedToolCalls: result.blockedToolCalls,
@@ -678,6 +686,7 @@ async function executeTaskRun(request) {
   );
   const payload = {
     status: result.status,
+    incomplete,
     threadId: result.sessionId,
     sandboxed: result.sandboxed,
     model: result.model,
@@ -700,7 +709,7 @@ async function executeTaskRun(request) {
     // A failed run's partial output can start with anything, such as "{"; the error says more.
     summary:
       result.status === 0
-        ? firstMeaningfulLine(rawOutput, `${taskMetadata.title} finished.`)
+        ? `${incomplete ? "Incomplete: " : ""}${firstMeaningfulLine(rawOutput, `${taskMetadata.title} finished.`)}`
         : firstMeaningfulLine(failureMessage, firstMeaningfulLine(rawOutput, `${taskMetadata.title} failed.`)),
     errorMessage: result.status === 0 ? null : result.error?.message ?? null,
     jobTitle: taskMetadata.title,

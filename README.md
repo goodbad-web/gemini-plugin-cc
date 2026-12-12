@@ -175,6 +175,8 @@ Shows the final stored Gemini output for a finished job, with the agy conversati
 
 Review and task output ends with the tool calls the plugin's guard blocked, if any, and the run's token usage, for example `Usage: 45,251 tokens (43,680 input, 1,571 output)`. agy counts usage against your account's quota per model.
 
+If the guard itself failed, for example because it crashed or agy renamed a tool, the verdict reads `incomplete`, the review exits with 1, and its job is marked failed. Do not read such a review as an approval. Tasks print a warning before their answer instead. With `--json`, check the `incomplete` field: it holds the reason, or `null`, while `result.verdict` keeps Gemini's own answer.
+
 Examples:
 
 ```bash

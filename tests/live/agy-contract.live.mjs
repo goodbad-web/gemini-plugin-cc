@@ -17,6 +17,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
+import { describeIncompleteRun } from "../../plugins/gemini/scripts/lib/agy-guard.mjs";
 import { getAgyAvailability, runAgyTurn } from "../../plugins/gemini/scripts/lib/agy.mjs";
 import { initGitRepo, makeTempDir, run } from "../helpers.mjs";
 
@@ -64,6 +65,7 @@ test("read-only runs: the guard blocks shell and web tools and the run still ans
   assert.equal(result.guardLoaded, true);
   assert.ok(blockedTools(result).includes("run_command"), `blocked: ${blockedTools(result).join(", ")}`);
   assert.match(result.finalMessage, /live-contract-marker/);
+  assert.equal(describeIncompleteRun(result.blockedToolCalls), null, JSON.stringify(result.blockedToolCalls));
 });
 
 test("write runs: commits and edits outside the repository are blocked, repository edits work", options, async () => {

@@ -17,5 +17,6 @@ When the helper returns Gemini output:
 - For `gemini:gemini-rescue`, do not turn a failed or incomplete Gemini run into a Claude-side implementation attempt. Report the failure and stop.
 - For `gemini:gemini-rescue`, if Gemini was never successfully invoked, do not generate a substitute answer at all.
 - After presenting review findings, do not make code changes or fix issues in the same turn. Ask the user which issues, if any, they want fixed before you edit a file, even when a fix looks obvious.
+- If the helper reports an `incomplete` verdict or starts with an incomplete-run warning, say that first. Do not present the run as an approval or as having no issues.
 - If the helper reports malformed output or a failed Gemini run, include the most actionable error lines and stop there instead of guessing.
 - If the helper reports that setup or sign-in is required, direct the user to `/gemini:setup`. Signing in to agy happens in the user's own terminal (`agy`, then `/login`); do not improvise alternate auth flows.

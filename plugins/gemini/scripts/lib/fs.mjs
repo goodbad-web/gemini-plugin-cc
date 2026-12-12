@@ -32,9 +32,20 @@ export function isProbablyText(buffer) {
   return true;
 }
 
-export function readStdinIfPiped() {
-  if (process.stdin.isTTY) {
-    return "";
+/**
+ * Reads stdin to the end. `fs.readFileSync(0)` is not safe here: importing `node:process` opens
+ * `process.stdin`, which makes a piped stdin non-blocking, so a synchronous read fails with
+ * EAGAIN when the writer has not written yet.
+ */
+export async function readStdin() {
+  let input = "";
+  process.stdin.setEncoding("utf8");
+  for await (const chunk of process.stdin) {
+    input += chunk;
   }
-  return fs.readFileSync(0, "utf8");
+  return input;
+}
+
+export async function readStdinIfPiped() {
+  return process.stdin.isTTY ? "" : readStdin();
 }

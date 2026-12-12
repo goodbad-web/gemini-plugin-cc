@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
 import process from "node:process";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 import { getAgyAvailability } from "./lib/agy.mjs";
+import { readStdin } from "./lib/fs.mjs";
 import { collectReviewContext } from "./lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import { getConfig, listJobs, PLUGIN_DATA_ENV, updateStateFile } from "./lib/state.mjs";
@@ -30,8 +30,8 @@ const MAX_UNEXPECTED_ANSWER_CHARS = 400;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 
-function readHookInput() {
-  const raw = fs.readFileSync(0, "utf8").trim();
+async function readHookInput() {
+  const raw = (await readStdin()).trim();
   if (!raw) {
     return {};
   }
@@ -200,8 +200,8 @@ function withNote(message, note) {
   return note ? `${message} ${note}` : message;
 }
 
-function main() {
-  const input = readHookInput();
+async function main() {
+  const input = await readHookInput();
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const config = getConfig(workspaceRoot);
@@ -260,7 +260,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   process.stderr.write(`${message}\n`);

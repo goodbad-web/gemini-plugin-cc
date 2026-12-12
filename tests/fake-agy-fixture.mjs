@@ -219,7 +219,9 @@ function preToolDecision(name, parameters) {
     }
     for (const handler of group.hooks || []) {
       const input = JSON.stringify({ conversationId, workspacePaths, artifactDirectoryPath: ARTIFACT_DIR, stepIdx: step, toolCall: { name, args: parameters } });
-      const output = execFileSync("sh", ["-c", handler.command], { cwd, input, encoding: "utf8" }).trim();
+      // A payload the hook cannot parse makes it exit non-zero, like any crash.
+      const crash = BEHAVIOR.startsWith("guard-crash") && name === "view_file";
+      const output = execFileSync("sh", ["-c", handler.command], { cwd, input: crash ? "{" : input, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }).trim();
       if (!output) {
         continue;
       }
@@ -324,6 +326,15 @@ if (BEHAVIOR === "delayed" && !prompt.includes("Reply with exactly the word OK")
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
 }
 
+if (BEHAVIOR.startsWith("guard-crash")) {
+  tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
+  tool("run_command", { CommandLine: "git log --oneline", Cwd: process.cwd() });
+}
+
+if (BEHAVIOR === "unknown-tool") {
+  tool("open_document", { Path: path.join(process.cwd(), "README.md") });
+}
+
 if (prompt.includes("Reply with exactly the word OK")) {
   finish("SUCCESS", { response: say("OK") });
 } else if (prompt.includes("Run a stop-gate review of the previous Claude turn.")) {
@@ -333,14 +344,14 @@ if (prompt.includes("Reply with exactly the word OK")) {
   if (BEHAVIOR === "stop-unexpected") {
     finish("SUCCESS", { response: say("I think the turn looks mostly fine.") });
   }
-  finish("SUCCESS", { response: say(BEHAVIOR === "stop-block" ? "BLOCK: Missing empty-state guard in app.js." : "ALLOW: No blocking issues found in the previous turn.") });
+  finish("SUCCESS", { response: say(BEHAVIOR === "stop-block" || BEHAVIOR === "guard-crash-block" ? "BLOCK: Missing empty-state guard in app.js." : "ALLOW: No blocking issues found in the previous turn.") });
 } else if (prompt.includes("performing an adversarial software review") || prompt.includes("performing a code review")) {
   const review = prompt.includes("performing an adversarial software review")
     ? reviewObject("needs-attention", "One adversarial concern.", [
         { severity: "high", title: "Missing empty-state guard", body: "The change assumes data is always present.", file: "app.js", line_start: 1, line_end: 1, confidence: 0.8, recommendation: "Handle empty collections before indexing." }
       ])
     : reviewObject("approve", "No material issues found.", []);
-  if (BEHAVIOR === "review-invalid") {
+  if (BEHAVIOR === "review-invalid" || BEHAVIOR === "guard-crash-invalid") {
     finish("SUCCESS", { response: say("Looks good to me overall.") });
   }
   if (BEHAVIOR === "review-failed-json") {
@@ -380,6 +391,8 @@ if (prompt.includes("Reply with exactly the word OK")) {
   // The effect is a no-op, so a guard failure cannot write outside the test folders.
   tool("write_to_file", { TargetFile: "/etc/gemini-plugin-test-outside.txt" }, () => null);
   finish("SUCCESS", { response: say("Tried to edit a file outside the repository.") });
+} else if (BEHAVIOR === "guard-crash-empty") {
+  finish("SUCCESS", { response: "" });
 } else {
   finish("SUCCESS", { response: say((resumeId ? "Resumed the prior conversation.\\n" : "") + "Handled the requested task.\\nTask prompt accepted.") });
 }

@@ -165,7 +165,9 @@ function runStopReview(cwd, input = {}, config = {}) {
 
   try {
     const payload = JSON.parse(result.stdout);
-    return parseStopReviewOutput(payload?.rawOutput);
+    const review = parseStopReviewOutput(payload?.rawOutput);
+    // Findings still count, but an ALLOW from a run that could not read everything does not.
+    return review.verdict === "allow" && payload?.incomplete ? { verdict: "incomplete", reason: payload.incomplete } : review;
   } catch {
     return { verdict: "error", reason: "The review returned invalid JSON." };
   }
@@ -250,6 +252,16 @@ async function main() {
     emitDecision({
       systemMessage: withNote(
         `The Gemini stop-time review could not run, so this stop goes through. ${review.reason} Run /gemini:setup to check Gemini, or /gemini:review --wait to review by hand.`,
+        runningTaskNote
+      )
+    });
+    return;
+  }
+
+  if (review.verdict === "incomplete") {
+    emitDecision({
+      systemMessage: withNote(
+        `The Gemini stop-time review could not finish, so this stop goes through without a review. ${review.reason} Run /gemini:review --wait to review by hand.`,
         runningTaskNote
       )
     });

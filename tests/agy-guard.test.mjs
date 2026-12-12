@@ -10,7 +10,9 @@ import {
   createAgyGuard,
   decideToolCall,
   describeGuard,
+  describeIncompleteRun,
   findGuardedGitCommand,
+  GUARD_FAILURE_DECISION,
   GUARD_DIR_PREFIX,
   GUARD_HOOK_NAME,
   GUARD_HOOK_SCRIPT,
@@ -258,6 +260,21 @@ test("the guard hook command denies, stays silent, and fails closed", skipOnWind
   } finally {
     guard.cleanup();
   }
+});
+
+test("only tools the guard does not know make a read-only run incomplete", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const denied = (toolName, args) => ({ toolName, reason: decide("read-only", root, guardDir, toolName, args)?.reason });
+
+  const intended = ["run_command", "manage_task", "write_file", "edit_file", "search_web", "mcp_github_get_issue", "invoke_subagent", "swarm", "run_workflow", "ask_question", "generate_image", "schedule", "send_message"].map((name) => denied(name));
+  intended.push(denied("read_file", { Path: "/etc/hosts" }));
+  assert.ok(intended.every((call) => call.reason));
+  assert.equal(describeIncompleteRun(intended), null);
+
+  assert.match(describeIncompleteRun([...intended, denied("open_document")]), /does not know these tools and blocked them: open_document\.$/);
+  assert.match(describeIncompleteRun([denied("")]), /could not identify 1 tool call\.$/);
+  assert.match(describeIncompleteRun([{ toolName: "read_file", reason: GUARD_FAILURE_DECISION.reason }]), /tool guard failed on 1 tool call\.$/);
 });
 
 test("the guard hook waits for a payload that arrives late", skipOnWindows, () => {

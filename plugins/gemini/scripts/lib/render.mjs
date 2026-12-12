@@ -326,11 +326,15 @@ export function renderReviewResult(parsedResult, meta) {
     return `${lines.join("\n").trimEnd()}\n`;
   }
 
+  // A broken guard can also block agy's "finish" tool, and the answer then often fails to parse.
+  const incompleteLines = meta.incomplete ? ["Verdict: incomplete", "", `WARNING: Do not rely on this review. ${meta.incomplete}`, ""] : [];
+
   if (!parsedResult.parsed) {
     const lines = [
       `# Gemini ${meta.reviewLabel}`,
       "",
       `Target: ${meta.targetLabel}`,
+      ...incompleteLines,
       "Gemini did not return valid structured JSON.",
       "",
       `- Parse error: ${parsedResult.parseError}`
@@ -352,6 +356,7 @@ export function renderReviewResult(parsedResult, meta) {
       `# Gemini ${meta.reviewLabel}`,
       "",
       `Target: ${meta.targetLabel}`,
+      ...incompleteLines,
       "Gemini returned JSON with an unexpected review shape.",
       "",
       `- Validation error: ${validationError}`
@@ -373,14 +378,15 @@ export function renderReviewResult(parsedResult, meta) {
     `# Gemini ${meta.reviewLabel}`,
     "",
     `Target: ${meta.targetLabel}`,
-    `Verdict: ${data.verdict}`,
+    `Verdict: ${meta.incomplete ? `incomplete (Gemini answered "${data.verdict}")` : data.verdict}`,
+    ...(meta.incomplete ? ["", `WARNING: Do not rely on this verdict. ${meta.incomplete}`] : []),
     "",
     data.summary,
     ""
   ];
 
   if (findings.length === 0) {
-    lines.push("No material findings.");
+    lines.push(meta.incomplete ? "No findings, but the review is incomplete." : "No material findings.");
   } else {
     lines.push("Findings:");
     for (const finding of findings) {
@@ -406,6 +412,11 @@ export function renderReviewResult(parsedResult, meta) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
+/** Goes first in a task's output, because readers may stop at the answer. */
+function formatIncompleteNotice(incomplete) {
+  return incomplete ? `WARNING: This run is incomplete. ${incomplete}\n\n` : "";
+}
+
 export function renderTaskResult(parsedResult, meta = {}) {
   const rawOutput = typeof parsedResult?.rawOutput === "string" ? parsedResult.rawOutput : "";
   const failureMessage = String(parsedResult?.failureMessage ?? "").trim();
@@ -413,12 +424,13 @@ export function renderTaskResult(parsedResult, meta = {}) {
   const detailLines = [];
   appendRunDetails(detailLines, meta);
   const details = detailLines.length > 0 ? `${detailLines.join("\n")}\n` : "";
+  const notice = formatIncompleteNotice(meta.incomplete);
   if (rawOutput) {
     const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    return `${failureMessage ? `${output}\nGemini run failed: ${failureMessage}\n` : output}${warnings}${details}`;
+    return `${notice}${failureMessage ? `${output}\nGemini run failed: ${failureMessage}\n` : output}${warnings}${details}`;
   }
 
-  return `${failureMessage || "Gemini did not return a final message."}\n${warnings}${details}`;
+  return `${notice}${failureMessage || "Gemini did not return a final message."}\n${warnings}${details}`;
 }
 
 export function renderStatusReport(report) {
@@ -506,7 +518,7 @@ export function renderStoredJobResult(job, storedJob) {
     "";
   if (rawOutput) {
     const output = rawOutput.endsWith("\n") ? rawOutput : `${rawOutput}\n`;
-    return appendSessionFooter(output, threadId);
+    return appendSessionFooter(`${formatIncompleteNotice(storedJob?.result?.incomplete)}${output}`, threadId);
   }
 
   if (storedJob?.rendered) {

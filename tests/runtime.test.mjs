@@ -274,11 +274,70 @@ test("review keeps working when the guard blocks Gemini's shell and web calls", 
   assert.equal(result.status, 0, result.stderr);
   const payload = JSON.parse(result.stdout);
   assert.equal(payload.result.verdict, "approve");
+  assert.equal(payload.incomplete, null);
   assert.deepEqual(
     payload.gemini.blockedToolCalls.map((call) => call.toolName),
     ["run_command", "read_url_content", "view_file", "invoke_subagent"]
   );
   assert.deepEqual(payload.gemini.warnings, []);
+});
+
+for (const [behavior, problem] of [
+  ["guard-crash", /tool guard failed on 1 tool call\./],
+  ["unknown-tool", /does not know these tools and blocked them: open_document\./]
+]) {
+  test(`review fails instead of approving after a plugin failure (${behavior})`, { skip: !GUARDED }, () => {
+    const repo = makeDirtyRepo();
+    const { env } = setupFake(behavior);
+
+    const result = companion(["review"], { cwd: repo, env });
+
+    assert.equal(result.status, 1, result.stderr);
+    assert.match(result.stdout, /^Verdict: incomplete \(Gemini answered "approve"\)$/m);
+    assert.match(result.stdout, /WARNING: Do not rely on this verdict\./);
+    assert.match(result.stdout, problem);
+    assert.doesNotMatch(result.stdout, /No material findings/);
+
+    const stored = companion(["result"], { cwd: repo, env });
+    assert.match(stored.stdout, /Verdict: incomplete/);
+    const status = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+    assert.equal(status.latestFinished.status, "failed");
+    assert.match(status.latestFinished.errorMessage, problem);
+  });
+}
+
+test("review reports a plugin failure when the answer is not valid JSON either", { skip: !GUARDED }, () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("guard-crash-invalid");
+
+  const result = companion(["review"], { cwd: repo, env });
+
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stdout, /Verdict: incomplete\n\nWARNING: Do not rely on this review\. .*tool guard failed on 1 tool call\.\n\nGemini did not return valid structured JSON\./);
+});
+
+test("a task flags a plugin failure before its answer and keeps the answer", { skip: !GUARDED }, () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("guard-crash");
+
+  const result = companion(["task", "look at the README"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^WARNING: This run is incomplete\. .*tool guard failed on 1 tool call\.\n\n\S/);
+  assert.match(companion(["result"], { cwd: repo, env }).stdout, /^WARNING: This run is incomplete\./);
+  const status = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(status.latestFinished.status, "completed");
+  assert.match(status.latestFinished.summary, /^Incomplete: Handled the requested task\./);
+});
+
+test("a task flags a plugin failure when there is no answer", { skip: !GUARDED }, () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("guard-crash-empty");
+
+  const result = companion(["task", "look at the README"], { cwd: repo, env });
+
+  assert.match(result.stdout, /^WARNING: This run is incomplete\. .*\n\nGemini did not return a final message\./);
+  assert.match(companion(["result"], { cwd: repo, env }).stdout, /^WARNING: This run is incomplete\./);
 });
 
 test("review accepts JSON wrapped in a Markdown fence", () => {
@@ -1067,6 +1126,21 @@ test("stop hook shows what the review said when it lacks an ALLOW or BLOCK line"
 
   assert.equal(output.decision, undefined);
   assert.match(output.systemMessage, /without the ALLOW or BLOCK line it was asked for\. It answered: I think the turn looks mostly fine\./);
+});
+
+test("stop hook does not take an ALLOW from an incomplete run, but keeps its findings", { skip: !GUARDED }, () => {
+  const repo = makeDirtyRepo();
+  const { binDir } = setupFake("ok");
+  const env = buildEnv(binDir);
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+
+  installFakeAgy(binDir, "guard-crash");
+  const allowed = stopHook(repo, env);
+  assert.equal(allowed.decision, undefined);
+  assert.match(allowed.systemMessage, /could not finish.*tool guard failed on 1 tool call\./);
+
+  installFakeAgy(binDir, "guard-crash-block");
+  assert.equal(stopHook(repo, env).decision, "block");
 });
 
 test("stop hook stops blocking after three blocks in a row in one session", () => {

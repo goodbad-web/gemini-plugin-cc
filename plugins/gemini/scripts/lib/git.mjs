@@ -12,6 +12,10 @@ const DEFAULT_INLINE_DIFF_MAX_BYTES = 1024 * 1024;
 const DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--submodule=diff"];
 // agy's model can view files but cannot list folders or search, so read-only runs get a file list.
 const REPOSITORY_FILE_LIST_MAX_BYTES = 32 * 1024;
+// Caps for review-context sections that grow with the number of files, such as a repository with
+// an unignored node_modules: without them the prompt can exceed the model's input limit.
+const GIT_STATUS_MAX_BYTES = 64 * 1024;
+const OMITTED_FILE_LIST_MAX_BYTES = 16 * 1024;
 
 // Print non-ASCII paths as they are, so Gemini can open them; git would show "caf\303\251.js".
 const GIT_CONFIG_ARGS = ["-c", "core.quotePath=false"];
@@ -134,8 +138,11 @@ export function detectDefaultBranch(cwd) {
   const symbolic = git(cwd, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
   if (symbolic.status === 0) {
     const remoteHead = symbolic.stdout.trim();
-    if (remoteHead.startsWith("refs/remotes/origin/")) {
-      return remoteHead.replace("refs/remotes/origin/", "");
+    // Compare with the remote branch itself: a local branch of the same name may be missing or
+    // behind, and then upstream commits would be reviewed as changes of this branch.
+    const exists = git(cwd, ["show-ref", "--verify", "--quiet", remoteHead]);
+    if (remoteHead.startsWith("refs/remotes/origin/") && exists.status === 0) {
+      return remoteHead.replace("refs/remotes/", "");
     }
   }
 
@@ -236,26 +243,54 @@ function formatSection(title, body) {
   return [`## ${title}`, "", text.trim() ? text : "(none)", ""].join("\n");
 }
 
+/**
+ * Reads an untracked file for the review context. Symlinks are never followed: their target may
+ * be outside the repository, which the read-only guard would refuse to read, or a device such as
+ * /dev/zero. The context shows the link text instead, which is what git would commit.
+ */
 function formatUntrackedFile(cwd, relativePath) {
   const absolutePath = path.join(cwd, relativePath);
   let stat;
   try {
-    stat = fs.statSync(absolutePath);
+    stat = fs.lstatSync(absolutePath);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+    return `### ${relativePath}\n(skipped: unreadable file)`;
+  }
+  if (stat.isSymbolicLink()) {
+    let target = "";
+    try {
+      target = fs.readlinkSync(absolutePath);
+    } catch {
+      return `### ${relativePath}\n(symlink; target unreadable)`;
+    }
+    return `### ${relativePath}\n(symlink -> ${target})`;
   }
   if (stat.isDirectory()) {
     return `### ${relativePath}\n(skipped: directory)`;
+  }
+  if (!stat.isFile()) {
+    return `### ${relativePath}\n(skipped: not a regular file)`;
   }
   if (stat.size > MAX_UNTRACKED_BYTES) {
     return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit; read it with view_file if needed)`;
   }
 
   let buffer;
+  let fd = null;
   try {
-    buffer = fs.readFileSync(absolutePath);
+    // O_NOFOLLOW closes the gap between lstat and open in which the file could become a symlink.
+    fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.size > MAX_UNTRACKED_BYTES) {
+      return `### ${relativePath}\n(skipped: changed while it was read)`;
+    }
+    buffer = fs.readFileSync(fd);
   } catch {
-    return `### ${relativePath}\n(skipped: broken symlink or unreadable file)`;
+    return `### ${relativePath}\n(skipped: unreadable file)`;
+  } finally {
+    if (fd !== null) {
+      fs.closeSync(fd);
+    }
   }
   if (!isProbablyText(buffer)) {
     return `### ${relativePath}\n(skipped: binary file)`;
@@ -264,23 +299,51 @@ function formatUntrackedFile(cwd, relativePath) {
   return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
 }
 
-/** Inlines untracked files until the budget left over from the diffs runs out. */
+/**
+ * Inlines untracked files until the budget left over from the diffs runs out. The files after
+ * that are not read and get one line together, so thousands of them cannot flood the prompt.
+ */
 function formatUntrackedFilesWithinBudget(cwd, files, budgetBytes) {
   const blocks = [];
   const omittedFiles = [];
   let remaining = budgetBytes;
   for (const file of files) {
+    if (omittedFiles.length > 0) {
+      omittedFiles.push(file);
+      continue;
+    }
     const block = formatUntrackedFile(cwd, file);
-    const size = Buffer.byteLength(block, "utf8");
+    const size = Buffer.byteLength(block, "utf8") + 2;
     if (size > remaining) {
       omittedFiles.push(file);
-      blocks.push(`### ${file}\n(omitted: review budget exhausted; read it with view_file)`);
       continue;
     }
     blocks.push(block);
     remaining -= size;
   }
+  if (omittedFiles.length > 0) {
+    blocks.push(
+      `(${omittedFiles.length} more untracked file(s) not inlined: the review budget is exhausted. They are listed under "Files Without Inline Diff"; read them with view_file.)`
+    );
+  }
   return { body: blocks.join("\n\n"), omittedFiles };
+}
+
+/** Keeps whole lines of `text` up to `maxBytes` and notes how many lines were left out. */
+function capLines(text, maxBytes, noun) {
+  const lines = String(text ?? "").split("\n");
+  const kept = [];
+  let used = 0;
+  for (const line of lines) {
+    const size = Buffer.byteLength(line, "utf8") + 1;
+    if (used + size > maxBytes) {
+      break;
+    }
+    kept.push(line);
+    used += size;
+  }
+  const dropped = lines.length - kept.length;
+  return dropped > 0 ? `${kept.join("\n")}\n(${dropped} more ${noun} not shown)` : kept.join("\n");
 }
 
 /**
@@ -333,7 +396,9 @@ export function formatFileListing(listing) {
 }
 
 function formatOmittedFiles(omittedFiles) {
-  return omittedFiles.length > 0 ? formatSection("Files Without Inline Diff", omittedFiles.join("\n")) : "";
+  return omittedFiles.length > 0
+    ? formatSection("Files Without Inline Diff", capLines(omittedFiles.join("\n"), OMITTED_FILE_LIST_MAX_BYTES, "files"))
+    : "";
 }
 
 function collectWorkingTreeContext(cwd, state, budgetBytes) {
@@ -351,7 +416,7 @@ function collectWorkingTreeContext(cwd, state, budgetBytes) {
   const untracked = formatUntrackedFilesWithinBudget(cwd, state.untracked, diffs.remaining);
   const omittedFiles = [...diffs.omittedFiles, ...untracked.omittedFiles];
   const parts = [
-    formatSection("Git Status", status),
+    formatSection("Git Status", capLines(status, GIT_STATUS_MAX_BYTES, "status entries")),
     ...diffs.sections.map((section) => formatSection(section.title, section.body)),
     formatSection("Untracked Files", untracked.body),
     formatOmittedFiles(omittedFiles)

@@ -33,7 +33,11 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Gemini review"/);
-  assert.match(source, /Do not call `BashOutput`/);
+  assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
+  assert.doesNotMatch(source, /BashOutput/);
+  assert.match(source, /passing `timeout: 600000` on the `Bash` call/);
+  assert.match(source, /run_in_background: true,\s*timeout: 600000/);
+  assert.match(source, /If the command output says the job is still running/i);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
   assert.match(source, /git status --short --untracked-files=all/);
   assert.match(source, /git diff --shortstat/);
@@ -60,7 +64,10 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.match(source, /run_in_background:\s*true/);
   assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" adversarial-review "\$ARGUMENTS"`/);
   assert.match(source, /description:\s*"Gemini adversarial review"/);
-  assert.match(source, /Do not call `BashOutput`/);
+  assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
+  assert.doesNotMatch(source, /BashOutput/);
+  assert.match(source, /passing `timeout: 600000` on the `Bash` call/);
+  assert.match(source, /run_in_background: true,\s*timeout: 600000/);
   assert.match(source, /Recommend waiting only when the scoped review is clearly tiny, roughly 1-2 files total/i);
   assert.match(source, /uses the same review target selection as `\/gemini:review`/i);
   assert.match(source, /supports working-tree review, branch review, and `--base <ref>`/i);
@@ -112,6 +119,13 @@ test("rescue command absorbs continue semantics and routes through the Gemini su
   assert.match(agent, /^name: gemini-rescue$/m);
   assert.match(agent, /thin forwarding wrapper/i);
   assert.match(agent, /Use exactly one `Bash` call/i);
+  assert.match(agent, /pass `timeout: 600000` on that `Bash` call/);
+  assert.match(agent, /Always run that Bash call in the foreground/i);
+  assert.doesNotMatch(agent, /prefer background execution/i);
+  assert.match(agent, /Never start a second `task` for the same request/);
+  assert.match(runtimeSkill, /Always run that Bash call in the foreground/i);
+  assert.match(runtimeSkill, /Pass `timeout: 600000` on the `Bash` call/);
+  assert.match(rescue, /one foreground `Bash` call \(with `timeout: 600000`\)/);
   assert.match(agent, /Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`/i);
   assert.match(agent, /Leave `--effort` unset unless the user explicitly requests/i);
   assert.match(agent, /Leave model unset by default/i);

@@ -28,5 +28,5 @@ The plugin hands work to Gemini through Google's Antigravity CLI (`agy`). Gemini
 - **Commits made in ways the command check cannot see.** The check parses the command line, including commands wrapped in `sh -c`, but not git aliases, scripts, or other tools. The post-run ref check reports such commits; it does not prevent them.
 - **The first tool call after agy stops loading the guard.** The plugin notices a missing guard when Gemini's first tool call arrives and stops the run, but that call may already have started.
 - **Your own agy configuration.** Your agy settings, hooks, MCP servers, and plugins apply to every run.
-- **What reaches Google.** The prompts include diffs, untracked file contents within a budget, and the repository's file list, and Gemini can open any file in the repository. agy sends this to Google's models under your account.
+- **What reaches Google.** The prompts include diffs, untracked file contents within a budget (untracked symlinks appear as their target path, never their contents), and the repository's file list, and Gemini can open any file in the repository. agy sends this to Google's models under your account.
 - **Windows.** The tool guard is off on Windows.

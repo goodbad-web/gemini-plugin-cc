@@ -67,18 +67,19 @@ function cleanupSessionJobs(cwd, sessionId) {
   }
 
   const state = loadState(workspaceRoot);
-  const removedJobs = state.jobs.filter((job) => job.sessionId === sessionId);
-  if (removedJobs.length === 0) {
+  // Only jobs that are still active end with the session. Finished jobs stay, so a session that
+  // is resumed later (`claude --resume` keeps its session id) can still read their results and
+  // continue their Gemini conversation; the state keeps a bounded number of jobs.
+  const activeJobs = state.jobs.filter(
+    (job) => job.sessionId === sessionId && (job.status === "queued" || job.status === "running")
+  );
+  if (activeJobs.length === 0) {
     return;
   }
 
   // Stop the processes before dropping the records, so a worker that is still reporting
   // progress cannot write its record back after it was removed.
-  for (const job of removedJobs) {
-    const stillRunning = job.status === "queued" || job.status === "running";
-    if (!stillRunning) {
-      continue;
-    }
+  for (const job of activeJobs) {
     try {
       terminateProcessTree(job.pid ?? Number.NaN);
     } catch {
@@ -91,8 +92,9 @@ function cleanupSessionJobs(cwd, sessionId) {
     }
   }
 
+  const activeIds = new Set(activeJobs.map((job) => job.id));
   updateState(workspaceRoot, (next) => {
-    next.jobs = next.jobs.filter((job) => job.sessionId !== sessionId);
+    next.jobs = next.jobs.filter((job) => !activeIds.has(job.id));
   });
 }
 

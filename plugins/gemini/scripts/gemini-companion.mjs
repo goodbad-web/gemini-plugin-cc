@@ -57,6 +57,7 @@ import {
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  processAlive,
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
@@ -89,20 +90,41 @@ const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json"
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
 const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
+// A foreground review or task runs in a detached worker and the command only follows it, for at
+// most this long: below the 10-minute cap of Claude Code's Bash tool, so the command can hand back
+// the job id itself instead of being cut off and losing the result.
+const DEFAULT_WAIT_BUDGET_MS = 9 * 60 * 1000;
+const WAIT_BUDGET_ENV = "GEMINI_COMPANION_WAIT_BUDGET_MS";
+const FOLLOW_POLL_INTERVAL_MS = 250;
+const FOLLOWER_WATCHDOG_INTERVAL_MS = 1000;
+const LOG_LINE_PATTERN = /^\[\d{4}-\d{2}-\d{2}T[^\]]*Z\] (.*)$/;
 
-function printUsage() {
-  console.log(
-    [
-      "Usage:",
-      "  node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
-      "  node scripts/gemini-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>]",
-      "  node scripts/gemini-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <level>] [focus text]",
-      "  node scripts/gemini-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [prompt]",
-      "  node scripts/gemini-companion.mjs status [job-id] [--all] [--json]",
-      "  node scripts/gemini-companion.mjs result [job-id] [--json]",
-      "  node scripts/gemini-companion.mjs cancel [job-id] [--json]"
-    ].join("\n")
-  );
+const USAGE = {
+  setup:
+    "node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
+  review:
+    "node scripts/gemini-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>]",
+  "adversarial-review":
+    "node scripts/gemini-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <level>] [--wait-budget-ms <ms>] [focus text]",
+  task:
+    "node scripts/gemini-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>] [prompt]",
+  status: "node scripts/gemini-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
+  result: "node scripts/gemini-companion.mjs result [job-id] [--json]",
+  cancel: "node scripts/gemini-companion.mjs cancel [job-id] [--json]",
+  "task-resume-candidate": "node scripts/gemini-companion.mjs task-resume-candidate [--json]"
+};
+
+function printUsage(subcommand = null) {
+  const lines = subcommand && USAGE[subcommand] ? [USAGE[subcommand]] : Object.entries(USAGE).filter(([name]) => name !== "task-resume-candidate").map(([, line]) => line);
+  console.log(["Usage:", ...lines.map((line) => `  ${line}`)].join("\n"));
+}
+
+/**
+ * Commands that take free text (review focus, task prompt) treat `--help` as a help request only
+ * when it is all that is left after the options, so focus text that mentions `--help` still works.
+ */
+function isHelpRequest(positionals) {
+  return positionals.length === 1 && (positionals[0] === "--help" || positionals[0] === "-h");
 }
 
 function outputResult(value, asJson) {
@@ -208,18 +230,28 @@ function normalizeArgv(argv) {
   return argv;
 }
 
+// No single-letter aliases: review focus and task text often contain `-m` or `-C` (as in
+// `python -m pytest` or `make -C build`), and an alias would turn that text into an option.
 function parseCommandInput(argv, config = {}) {
-  return parseArgs(normalizeArgv(argv), {
-    ...config,
-    aliasMap: {
-      C: "cwd",
-      ...(config.aliasMap ?? {})
-    }
-  });
+  return parseArgs(normalizeArgv(argv), config);
 }
 
 function resolveCommandCwd(options = {}) {
-  return options.cwd ? path.resolve(process.cwd(), options.cwd) : process.cwd();
+  if (!options.cwd) {
+    return process.cwd();
+  }
+  const cwd = path.resolve(process.cwd(), options.cwd);
+  let isDirectory = false;
+  try {
+    isDirectory = fs.statSync(cwd).isDirectory();
+  } catch {
+    isDirectory = false;
+  }
+  if (!isDirectory) {
+    // Otherwise the first child process fails with ENOENT and looks like a missing agy or git.
+    throw new Error(`--cwd ${options.cwd} is not a directory.`);
+  }
+  return cwd;
 }
 
 function resolveCommandWorkspace(options = {}) {
@@ -473,6 +505,10 @@ function resolveLatestTrackedTaskSession(cwd, options = {}) {
   return findLatestResumableTaskJob(visibleJobs);
 }
 
+function reviewFailureMessage(result) {
+  return result.error?.message || String(result.stderr ?? "").trim() || `Gemini exited with status ${result.status}.`;
+}
+
 async function executeReviewRun(request) {
   ensureAgyAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -502,7 +538,7 @@ async function executeReviewRun(request) {
   const parsed = parseStructuredOutput(result.finalMessage, {
     structuredOutput: result.status === 0 ? result.structuredOutput : null,
     status: result.status,
-    failureMessage: result.error?.message ?? result.stderr
+    failureMessage: result.status === 0 ? null : reviewFailureMessage(result)
   });
   const payload = {
     review: reviewName,
@@ -543,9 +579,12 @@ async function executeReviewRun(request) {
       warnings: result.warnings,
       blockedToolCalls: result.blockedToolCalls,
       usage: result.usage,
-      failureMessage: result.status === 0 ? null : result.error?.message ?? null
+      failureMessage: result.status === 0 ? null : reviewFailureMessage(result)
     }),
-    summary: parsed.parsed?.summary ?? result.error?.message ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`),
+    summary:
+      result.status === 0
+        ? parsed.parsed?.summary ?? parsed.parseError ?? firstMeaningfulLine(result.finalMessage, `${reviewName} finished.`)
+        : firstMeaningfulLine(reviewFailureMessage(result), `${reviewName} failed.`),
     errorMessage: result.status === 0 ? null : result.error?.message ?? null,
     jobTitle: `Gemini ${reviewName}`,
     jobClass: "review",
@@ -756,7 +795,7 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
-function spawnDetachedTaskWorker(cwd, jobId) {
+function spawnDetachedJobWorker(cwd, jobId) {
   const scriptPath = path.join(ROOT_DIR, "scripts", "gemini-companion.mjs");
   const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
     cwd,
@@ -769,21 +808,29 @@ function spawnDetachedTaskWorker(cwd, jobId) {
   return child;
 }
 
-function enqueueBackgroundTask(cwd, job, request) {
+/**
+ * Records a job and starts its detached worker. The record is written before the worker starts,
+ * so the worker always finds it. `extra` lands in the record, such as the pid of a command that
+ * follows the job.
+ */
+function enqueueDetachedJob(cwd, job, request, extra = {}) {
   const { logFile } = createTrackedProgress(job);
-  appendLogLine(logFile, "Queued for background execution.");
+  appendLogLine(logFile, extra.followerPid || extra.followed ? "Started in a detached worker." : "Queued for background execution.");
 
-  const child = spawnDetachedTaskWorker(cwd, job.id);
+  const { followed: _followed, ...recordExtra } = extra;
   const queuedRecord = {
     ...job,
+    ...recordExtra,
     status: "queued",
     phase: "queued",
-    pid: child.pid ?? null,
+    pid: null,
     logFile,
     request
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
+  const child = spawnDetachedJobWorker(cwd, job.id);
+  upsertJob(job.workspaceRoot, { id: job.id, pid: child.pid ?? null });
 
   return {
     payload: {
@@ -797,14 +844,158 @@ function enqueueBackgroundTask(cwd, job, request) {
   };
 }
 
+function resolveWaitBudgetMs(value) {
+  const raw = value ?? process.env[WAIT_BUDGET_ENV];
+  if (raw == null || String(raw).trim() === "") {
+    return DEFAULT_WAIT_BUDGET_MS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`--wait-budget-ms must be a number of milliseconds, not "${raw}".`);
+  }
+  return parsed;
+}
+
+/** Copies the worker's progress lines from the job log to stderr, as a foreground run prints them. */
+function createLogTail(logFile) {
+  let offset = 0;
+  let pending = "";
+  return () => {
+    if (!logFile) {
+      return;
+    }
+    let chunk = "";
+    try {
+      const size = fs.statSync(logFile).size;
+      if (size <= offset) {
+        return;
+      }
+      const fd = fs.openSync(logFile, "r");
+      try {
+        const buffer = Buffer.alloc(size - offset);
+        fs.readSync(fd, buffer, 0, buffer.length, offset);
+        chunk = buffer.toString("utf8");
+        offset = size;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      return;
+    }
+    const lines = (pending + chunk).split("\n");
+    pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const match = LOG_LINE_PATTERN.exec(line);
+      if (match && match[1].trim()) {
+        process.stderr.write(`[gemini] ${match[1].trim()}\n`);
+      }
+    }
+  };
+}
+
+function renderStillRunning(payload) {
+  const minutes = Math.round(payload.waitBudgetMs / 6000) / 10;
+  return [
+    `${payload.title} ${payload.jobId} is still running: this command stopped following it after ${minutes} minute(s), and Gemini keeps working in the background.`,
+    `- Wait for it: /gemini:status ${payload.jobId} --wait`,
+    `- Read the result when it finishes: /gemini:result ${payload.jobId}`,
+    `- Stop it: /gemini:cancel ${payload.jobId}`,
+    ""
+  ].join("\n");
+}
+
+/**
+ * Starts a review or task in a detached worker and follows it until it finishes or the wait
+ * budget runs out. A Bash call that is cut off then loses nothing: the job keeps its result, and
+ * `/gemini:status` and `/gemini:result` find it by the id this command prints.
+ *
+ * A write run stops when this command dies (the worker watches `followerPid`), so pressing Esc
+ * still stops edits to the repository. A read-only run keeps going and keeps its result.
+ */
+async function runDetachedAndFollow(cwd, job, request, options = {}) {
+  const waitBudgetMs = options.waitBudgetMs;
+  const extra = request.write ? { followerPid: process.pid } : { followed: true };
+  const { logFile } = enqueueDetachedJob(cwd, job, request, extra);
+  const tail = options.json ? () => {} : createLogTail(logFile);
+  const deadline = Date.now() + waitBudgetMs;
+  let lastReconcile = Date.now();
+
+  for (;;) {
+    tail();
+    const stored = readStoredJob(job.workspaceRoot, job.id);
+    if (stored && !isActiveJobStatus(stored.status)) {
+      tail();
+      return finishFollowedJob(stored, options);
+    }
+    if (Date.now() >= deadline) {
+      break;
+    }
+    if (Date.now() - lastReconcile >= 2000) {
+      // A worker that died without a word is marked failed here, so the loop ends.
+      reconcileStaleJobs(job.workspaceRoot);
+      lastReconcile = Date.now();
+      if (!listJobs(job.workspaceRoot).some((entry) => entry.id === job.id)) {
+        // SessionEnd removes the records of the jobs it stops.
+        throw new Error(`Gemini job ${job.id} was stopped and removed before it finished, for example because its Claude session ended.`);
+      }
+    }
+    await sleep(Math.min(FOLLOW_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+  }
+
+  if (request.write) {
+    // Hand the job over: the worker must not stop it when this command exits.
+    upsertJob(job.workspaceRoot, { id: job.id, followerPid: null });
+  }
+  appendLogLine(logFile, `The command that started this job stopped following it after ${waitBudgetMs} ms; the job continues.`);
+  const payload = {
+    jobId: job.id,
+    status: "running",
+    stillRunning: true,
+    title: job.title,
+    summary: job.summary,
+    waitBudgetMs,
+    logFile
+  };
+  outputCommandResult(payload, renderStillRunning(payload), options.json);
+}
+
+function finishFollowedJob(stored, options = {}) {
+  if (stored.status === "cancelled") {
+    throw new Error(`Gemini job ${stored.id} was cancelled.${stored.errorMessage && stored.errorMessage !== "Cancelled by user." ? ` ${stored.errorMessage}` : ""}`);
+  }
+  if (stored.rendered == null && stored.result == null) {
+    // The run failed before Gemini answered, for example an unknown model or no conversation to
+    // resume: report it as the in-process run did, as an error.
+    throw new Error(stored.errorMessage || `Gemini job ${stored.id} ${stored.status} without output.`);
+  }
+  outputResult(options.json ? stored.result : stored.rendered ?? "", options.json);
+  if (stored.status !== "completed") {
+    process.exitCode = 1;
+  }
+}
+
+/**
+ * Runs a foreground review or task: in a followed detached worker, or in this process when
+ * `inProcess` is set (the stop-time review gate, which has its own timeout and must not leave a
+ * job behind).
+ */
+async function runForegroundJob(cwd, job, request, execute, options = {}) {
+  if (options.inProcess) {
+    await runForegroundCommand(job, (progress) => execute({ ...request, onProgress: progress }), { json: options.json });
+    return;
+  }
+  await runDetachedAndFollow(cwd, job, request, options);
+}
+
 async function handleReviewCommand(argv, config) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["base", "scope", "model", "effort", "cwd"],
-    booleanOptions: ["json", "background", "wait"],
-    aliasMap: {
-      m: "model"
-    }
+    valueOptions: ["base", "scope", "model", "effort", "cwd", "wait-budget-ms"],
+    booleanOptions: ["json", "background", "wait", "in-process"]
   });
+  if (isHelpRequest(positionals)) {
+    printUsage(config.reviewName === "Review" ? "review" : "adversarial-review");
+    return;
+  }
 
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
@@ -826,20 +1017,21 @@ async function handleReviewCommand(argv, config) {
     jobClass: "review",
     summary: metadata.summary
   });
-  await runForegroundCommand(
+  ensureAgyAvailable(cwd);
+  await runForegroundJob(
+    cwd,
     job,
-    (progress) =>
-      executeReviewRun({
-        cwd,
-        base: options.base,
-        scope: options.scope,
-        model,
-        effort,
-        focusText,
-        reviewName: config.reviewName,
-        onProgress: progress
-      }),
-    { json: options.json }
+    {
+      cwd,
+      base: options.base ?? null,
+      scope: options.scope ?? null,
+      model,
+      effort,
+      focusText,
+      reviewName: config.reviewName
+    },
+    executeReviewRun,
+    { json: options.json, inProcess: options["in-process"], waitBudgetMs: resolveWaitBudgetMs(options["wait-budget-ms"]) }
   );
 }
 
@@ -852,12 +1044,13 @@ async function handleReview(argv) {
 
 async function handleTask(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["model", "effort", "cwd", "prompt-file"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background"],
-    aliasMap: {
-      m: "model"
-    }
+    valueOptions: ["model", "effort", "cwd", "prompt-file", "wait-budget-ms"],
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "in-process"]
   });
+  if (isHelpRequest(positionals)) {
+    printUsage("task");
+    return;
+  }
 
   const effort = normalizeReasoningEffort(options.effort);
   const cwd = resolveCommandCwd(options);
@@ -894,29 +1087,57 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
-    const { payload } = enqueueBackgroundTask(cwd, job, request);
+    const { payload } = enqueueDetachedJob(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
 
+  const waitBudgetMs = resolveWaitBudgetMs(options["wait-budget-ms"]);
   const job = buildTaskJob(workspaceRoot, taskMetadata, write);
-  await runForegroundCommand(
+  if (!options["in-process"]) {
+    ensureAgyAvailable(cwd);
+    requireTaskRequest(prompt, resumeLast);
+  }
+  await runForegroundJob(
+    cwd,
     job,
-    (progress) =>
-      executeTaskRun({
-        cwd,
-        model,
-        effort,
-        prompt,
-        write,
-        sandbox,
-        web,
-        resumeLast,
-        jobId: job.id,
-        onProgress: progress
-      }),
-    { json: options.json }
+    buildTaskRequest({ cwd, model, effort, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
+    executeTaskRun,
+    { json: options.json, inProcess: options["in-process"], waitBudgetMs }
   );
+}
+
+/**
+ * Stops a write run whose following command died without handing the job over, for example when
+ * the user pressed Esc or Claude Code killed the Bash call: edits must not continue unseen.
+ */
+function watchFollower(workspaceRoot, jobId, followerPid) {
+  const timer = setInterval(() => {
+    if (processAlive(followerPid)) {
+      return;
+    }
+    clearInterval(timer);
+    const current = listJobs(workspaceRoot).find((job) => job.id === jobId);
+    const stored = readStoredJob(workspaceRoot, jobId) ?? current;
+    // The job file is written before the state when a run ends, so check both: a follower that
+    // exited because the job just finished must not get it cancelled.
+    if (!current || current.followerPid !== followerPid || !isActiveJobStatus(current.status) || !isActiveJobStatus(stored?.status)) {
+      return;
+    }
+    const message = "Stopped because the command that started this write run was stopped, so Gemini does not keep editing the repository.";
+    const completedAt = nowIso();
+    writeJobFile(workspaceRoot, jobId, { ...stored, status: "cancelled", phase: "cancelled", pid: null, geminiPid: null, completedAt, errorMessage: message });
+    upsertJob(workspaceRoot, { id: jobId, status: "cancelled", phase: "cancelled", pid: null, geminiPid: null, completedAt, errorMessage: message, summary: message });
+    appendLogLine(stored.logFile, message);
+    try {
+      terminateAgyProcessTree(Number(stored.geminiPid ?? current.geminiPid ?? Number.NaN), { graceMs: 1000 });
+    } finally {
+      // agy-runner stops an agy that is still starting once this worker is gone.
+      process.exit(130);
+    }
+  }, FOLLOWER_WATCHDOG_INTERVAL_MS);
+  timer.unref();
+  return timer;
 }
 
 async function handleTaskWorker(argv) {
@@ -928,7 +1149,6 @@ async function handleTaskWorker(argv) {
     throw new Error("Missing required --job-id for task-worker.");
   }
 
-  const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const storedJob = readStoredJob(workspaceRoot, options["job-id"]);
   if (!storedJob) {
@@ -937,8 +1157,10 @@ async function handleTaskWorker(argv) {
 
   const request = storedJob.request;
   if (!request || typeof request !== "object") {
-    throw new Error(`Stored job ${options["job-id"]} is missing its task request payload.`);
+    throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
   }
+  const watchdog =
+    Number.isInteger(storedJob.followerPid) && storedJob.followerPid > 0 ? watchFollower(workspaceRoot, storedJob.id, storedJob.followerPid) : null;
 
   const { logFile, progress } = createTrackedProgress(
     {
@@ -949,19 +1171,26 @@ async function handleTaskWorker(argv) {
       logFile: storedJob.logFile ?? null
     }
   );
-  await runTrackedJob(
-    {
-      ...storedJob,
-      workspaceRoot,
-      logFile
-    },
-    () =>
-      executeTaskRun({
-        ...request,
-        onProgress: progress
-      }),
-    { logFile }
-  );
+  const execute = storedJob.jobClass === "review" ? executeReviewRun : executeTaskRun;
+  try {
+    await runTrackedJob(
+      {
+        ...storedJob,
+        workspaceRoot,
+        logFile
+      },
+      () =>
+        execute({
+          ...request,
+          onProgress: progress
+        }),
+      { logFile }
+    );
+  } finally {
+    if (watchdog) {
+      clearInterval(watchdog);
+    }
+  }
 }
 
 async function handleStatus(argv) {
@@ -1109,9 +1338,17 @@ async function handleCancel(argv) {
 
 async function main() {
   const [subcommand, ...argv] = process.argv.slice(2);
-  if (!subcommand || subcommand === "help" || subcommand === "--help") {
+  if (!subcommand || subcommand === "help" || subcommand === "--help" || subcommand === "-h") {
     printUsage();
     return;
+  }
+  // These commands take no free text, so `--help` anywhere is a help request. It must never reach
+  // the handler: `cancel "<id> --help"` would otherwise cancel the job.
+  if (["setup", "status", "result", "cancel", "task-resume-candidate"].includes(subcommand)) {
+    if (normalizeArgv(argv).some((token) => token === "--help" || token === "-h")) {
+      printUsage(subcommand);
+      return;
+    }
   }
 
   switch (subcommand) {

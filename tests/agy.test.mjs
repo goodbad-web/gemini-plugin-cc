@@ -155,6 +155,16 @@ test("parseStructuredOutput prefers agy's structured output over the text", () =
   assert.equal(missing.parseError, "agy failed");
 });
 
+test("parseStructuredOutput never takes a verdict from a failed run", () => {
+  const failed = parseStructuredOutput('{"verdict":"approve","summary":"interim","findings":[],"next_steps":[]}', {
+    status: 1,
+    failureMessage: "agy timed out"
+  });
+  assert.equal(failed.parsed, null);
+  assert.equal(failed.parseError, "agy timed out");
+  assert.match(failed.rawOutput, /interim/);
+});
+
 test("cleanAgyStderr strips colors, OAuth URLs, and repeated lines", () => {
   const cleaned = cleanAgyStderr(
     "\u001b[31mAuthentication expired. Please log back in.\u001b[0m\n  https://accounts.google.com/o/oauth2/auth?x=1\nAuthentication expired. Please log back in.\nother line\n"

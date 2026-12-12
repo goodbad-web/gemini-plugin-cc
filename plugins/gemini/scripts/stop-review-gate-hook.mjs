@@ -25,6 +25,8 @@ const MAX_CONSECUTIVE_BLOCKS = 3;
 const GATE_STATE_FILE = "review-gate.json";
 const GATE_STATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const STOP_REVIEW_CONTEXT_MAX_BYTES = 256 * 1024;
+const MAX_BLOCK_REASON_CHARS = 4000;
+const MAX_UNEXPECTED_ANSWER_CHARS = 400;
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(SCRIPT_DIR, "..");
 
@@ -106,14 +108,23 @@ function parseStopReviewOutput(rawOutput) {
     return { verdict: "allow", reason: null };
   }
   if (firstLine.startsWith("BLOCK:")) {
-    const reason = firstLine.slice("BLOCK:".length).trim() || text;
+    // Keep the lines after the BLOCK line too: reviews often list the findings there.
+    const reason = excerpt(text.slice(text.indexOf("BLOCK:") + "BLOCK:".length).trim(), MAX_BLOCK_REASON_CHARS) || text;
     return {
       verdict: "block",
       reason: `Gemini stop-time review found issues that still need fixes before ending the session: ${reason}`
     };
   }
 
-  return { verdict: "error", reason: "The review answered without the ALLOW or BLOCK line it was asked for." };
+  return {
+    verdict: "error",
+    reason: `The review answered without the ALLOW or BLOCK line it was asked for. It answered: ${excerpt(text, MAX_UNEXPECTED_ANSWER_CHARS)}`
+  };
+}
+
+function excerpt(text, limit) {
+  const value = String(text ?? "").trim();
+  return value.length <= limit ? value : `${value.slice(0, limit - 3).trimEnd()}...`;
 }
 
 function runStopReview(cwd, input = {}, config = {}) {
@@ -128,7 +139,7 @@ function runStopReview(cwd, input = {}, config = {}) {
     ...(config.reviewGateEffort ? ["--effort", String(config.reviewGateEffort)] : [])
   ];
   // The prompt carries the working tree, so it goes through stdin instead of argv.
-  const result = spawnSync(process.execPath, [scriptPath, "task", "--json", ...runtimeArgs], {
+  const result = spawnSync(process.execPath, [scriptPath, "task", "--json", "--in-process", ...runtimeArgs], {
     cwd,
     env: childEnv,
     encoding: "utf8",

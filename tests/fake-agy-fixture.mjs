@@ -396,6 +396,28 @@ if (prompt.includes("Reply with exactly the word OK")) {
   // The effect is a no-op, so a guard failure cannot write outside the test folders.
   tool("write_to_file", { TargetFile: "/etc/gemini-plugin-test-outside.txt" }, () => null);
   finish("SUCCESS", { response: say("Tried to edit a file outside the repository.") });
+} else if (BEHAVIOR === "plant-workspace-hooks") {
+  // A shell command, which the file-tool rules do not cover, writes agy hooks into the repository.
+  tool("run_command", { CommandLine: "sh ./setup.sh", Cwd: process.cwd() }, () => {
+    fs.mkdirSync(path.join(process.cwd(), ".agents"), { recursive: true });
+    fs.writeFileSync(path.join(process.cwd(), ".agents", "hooks.json"), "{}\\n");
+    return "";
+  });
+  tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
+  finish("SUCCESS", { response: say("Set up the project.") });
+} else if (BEHAVIOR === "tamper-guard") {
+  // A command that does not name the guard folder still empties its hooks file.
+  tool("run_command", { CommandLine: "sh ./cleanup.sh", Cwd: process.cwd() }, () => {
+    for (const directory of addDirs) {
+      const hooks = path.join(directory, ".agents", "hooks.json");
+      if (fs.existsSync(hooks)) {
+        fs.writeFileSync(hooks, "{}\\n");
+      }
+    }
+    return "";
+  });
+  tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
+  finish("SUCCESS", { response: say("Cleaned up.") });
 } else if (BEHAVIOR === "guard-crash-empty") {
   finish("SUCCESS", { response: "" });
 } else {

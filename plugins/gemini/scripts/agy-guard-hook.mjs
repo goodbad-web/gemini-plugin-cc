@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // agy PreToolUse hook written by lib/agy-guard.mjs for each plugin run.
-// Usage: node agy-guard-hook.mjs <read-only|write|write-offline> <workspace-root> <guard-dir> [sandbox]
+// Usage: node agy-guard-hook.mjs <read-only|write|write-offline> <workspace-root> <guard-dir> [sandbox|no-sandbox] [workspace-hooks-digest]
 // Reads the hook payload on stdin and prints a deny decision, or nothing to leave the call to
 // agy. Any failure exits non-zero, and the hook command then prints a deny decision instead.
 import process from "node:process";
@@ -8,9 +8,9 @@ import process from "node:process";
 import { decideToolCall, GUARD_MODES, recordDenial } from "./lib/agy-guard.mjs";
 import { readStdin } from "./lib/fs.mjs";
 
-const [mode, workspaceRoot, guardDir, sandbox] = process.argv.slice(2);
+const [mode, workspaceRoot, guardDir, sandbox, workspaceHooks] = process.argv.slice(2);
 if (!GUARD_MODES.includes(mode) || !workspaceRoot || !guardDir) {
-  process.stderr.write("Usage: agy-guard-hook.mjs <read-only|write|write-offline> <workspace-root> <guard-dir> [sandbox]\n");
+  process.stderr.write("Usage: agy-guard-hook.mjs <read-only|write|write-offline> <workspace-root> <guard-dir> [sandbox|no-sandbox] [workspace-hooks-digest]\n");
   process.exit(2);
 }
 
@@ -21,6 +21,7 @@ const decision = decideToolCall({
   guardDir,
   sandbox: sandbox === "sandbox",
   artifactDir: payload.artifactDirectoryPath ?? null,
+  workspaceHooks: workspaceHooks || null,
   toolCall: payload.toolCall
 });
 if (decision) {

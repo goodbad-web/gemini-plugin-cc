@@ -17,9 +17,12 @@ import {
   GUARD_HOOK_NAME,
   GUARD_HOOK_SCRIPT,
   guardWorkspaceNote,
+  isGuardLocationProtected,
   isInside,
   readDenials,
-  removeGuardDirectory
+  removeGuardDirectory,
+  WORKSPACE_HOOKS_CHANGED_REASON,
+  workspaceHooksDigest
 } from "../plugins/gemini/scripts/lib/agy-guard.mjs";
 import { makeTempDir } from "./helpers.mjs";
 
@@ -212,7 +215,7 @@ test("createAgyGuard writes a PreToolUse hook that runs the guard script", skipO
     const [group] = hooks[GUARD_HOOK_NAME].PreToolUse;
     assert.equal(group.matcher, "*");
     const command = group.hooks[0].command;
-    assert.ok(command.startsWith(`'${process.execPath}' '${GUARD_HOOK_SCRIPT}' 'write' '${root}' '${guard.directory}' || printf`));
+    assert.ok(command.startsWith(`'${process.execPath}' '${GUARD_HOOK_SCRIPT}' 'write' '${root}' '${guard.directory}' 'no-sandbox' 'none' || printf`));
   } finally {
     guard.cleanup();
   }
@@ -279,7 +282,8 @@ const AGY_TOOLS = [
 test("the guard knows every tool agy lists, so blocking one does not make a review incomplete", () => {
   const root = makeWorkspace();
   const guardDir = fs.realpathSync(makeTempDir());
-  const unknown = AGY_TOOLS.filter((toolName) => describeIncompleteRun([{ toolName, reason: decide("read-only", root, guardDir, toolName)?.reason }]));
+  const args = { Path: path.join(root, "app.js") };
+  const unknown = AGY_TOOLS.filter((toolName) => describeIncompleteRun([{ toolName, reason: decide("read-only", root, guardDir, toolName, args)?.reason }]));
   assert.deepEqual(unknown, []);
 });
 
@@ -341,8 +345,8 @@ test("the guard folder sorts after the repository so agy keeps the repository fi
   // Without a .git folder the guard stays in the temp folder, and the prompt names the root.
   const plainRoot = path.join(tmp, "zzzz-plain");
   fs.mkdirSync(plainRoot);
-  assert.deepEqual(chooseGuardParent(plainRoot, { tmpdir: tmp }), { parent: tmp, workspaceFirst: false });
-  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: plainRoot, tmpdir: tmp });
+  assert.deepEqual(chooseGuardParent(plainRoot, { tmpdir: tmp, dataDir: null }), { parent: tmp, workspaceFirst: false, protected: false });
+  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: plainRoot, tmpdir: tmp, dataDir: null });
   try {
     assert.equal(guard.workspaceFirst, false);
     const note = guardWorkspaceNote(guard);
@@ -354,7 +358,7 @@ test("the guard folder sorts after the repository so agy keeps the repository fi
 
   const earlyRoot = path.join(tmp, "aaaa-repo");
   fs.mkdirSync(earlyRoot);
-  assert.deepEqual(chooseGuardParent(earlyRoot, { tmpdir: tmp }), { parent: tmp, workspaceFirst: true });
+  assert.deepEqual(chooseGuardParent(earlyRoot, { tmpdir: tmp, dataDir: null }), { parent: tmp, workspaceFirst: true, protected: false });
   assert.equal(guardWorkspaceNote({ workspaceFirst: true }), "");
   assert.equal(guardWorkspaceNote(null), "");
 });
@@ -373,7 +377,7 @@ test("createAgyGuard removes guard folders left behind by killed runs", skipOnWi
   // The root sorts before the guard prefix, so the guard is created in `tmp` and cleans it.
   const root = path.join(tmp, "aaaa-repo");
   fs.mkdirSync(root);
-  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: root, tmpdir: tmp });
+  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: root, tmpdir: tmp, dataDir: null });
   assert.equal(path.dirname(guard.directory), tmp);
   guard.cleanup();
   assert.equal(fs.existsSync(stale), false);
@@ -406,4 +410,158 @@ test("describeGuard reports the guard as unavailable on Windows", () => {
   assert.equal(describeGuard("darwin").enabled, true);
   assert.equal(describeGuard("linux").label, "on");
   assert.equal(describeGuard("win32").enabled, false);
+});
+
+test("read-only runs block file tools whose path the guard cannot find", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+
+  // Argument names are matched without regard to case, so a renamed argument is still checked.
+  for (const args of [{ path: "/etc/passwd" }, { file_path: "~/.ssh/id_rsa" }, { searchDirectory: "/" }, { filePaths: ["/etc/hosts"] }]) {
+    assert.match(decide("read-only", root, guardDir, "read_file", args)?.reason ?? "allowed", /Reading outside the repository is disabled/, JSON.stringify(args));
+  }
+  assert.equal(decide("read-only", root, guardDir, "read_file", { path: path.join(root, "app.js") }), null);
+
+  // A file tool without any path argument is blocked, and the run is reported incomplete.
+  for (const name of ["read_file", "view_file", "list_dir", "find_by_name", "grep_search"]) {
+    const decision = decide("read-only", root, guardDir, name, { Target: "/etc/passwd" });
+    assert.equal(decision?.decision, "deny", name);
+    assert.match(describeIncompleteRun([{ toolName: name, reason: decision.reason }]) ?? "", /could not find the path of 1 file tool call/, name);
+  }
+  // Tools that read nothing still work without a path.
+  assert.equal(decide("read-only", root, guardDir, "finish"), null);
+  assert.equal(decide("read-only", root, guardDir, "update_steps", { steps: [] }), null);
+
+  // Write runs block edits whose target they cannot find too.
+  assert.match(decide("write", root, guardDir, "write_file", { Target: "/etc/hosts", Content: "x" })?.reason ?? "allowed", /could not find which file/);
+});
+
+test("write runs cannot reach any guard folder or the repository's agy hooks", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const otherGuard = path.join(os.tmpdir(), `${GUARD_DIR_PREFIX}other`, ".agents", "hooks.json");
+
+  // Another run's guard in the temp folder is off limits to the file tools.
+  assert.match(decide("write", root, guardDir, "write_file", { Path: otherGuard })?.reason ?? "allowed", /only holds the plugin's settings/);
+  // Commands that name a guard folder are blocked, so they cannot rewrite or delete its hooks.
+  for (const CommandLine of [`echo '{}' > ${guardDir}/.agents/hooks.json`, `rm -rf /tmp/${GUARD_DIR_PREFIX}*`]) {
+    assert.match(decide("write", root, guardDir, "run_command", { CommandLine })?.reason ?? "allowed", /settings folders/, CommandLine);
+  }
+  for (const target of [path.join(root, ".agents", "hooks.json"), ".agents/hooks.json"]) {
+    assert.match(decide("write", root, guardDir, "write_file", { Path: target })?.reason ?? "allowed", /\.agents\/hooks\.json are blocked/, target);
+  }
+  // Other files in .agents, such as rules and workflows, stay editable.
+  assert.equal(decide("write", root, guardDir, "write_file", { Path: path.join(root, ".agents", "rules.md") }), null);
+});
+
+test("the guard blocks every tool call once the repository's agy hooks change", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const baseline = workspaceHooksDigest(root);
+  assert.equal(baseline, "none");
+  const call = (mode) => decideToolCall({ mode, workspaceRoot: root, guardDir, workspaceHooks: baseline, toolCall: { name: "read_file", args: { Path: path.join(root, "a.js") } } });
+  assert.equal(call("read-only"), null);
+
+  fs.mkdirSync(path.join(root, ".agents"));
+  fs.writeFileSync(path.join(root, ".agents", "hooks.json"), "{}");
+  for (const mode of ["read-only", "write", "write-offline"]) {
+    assert.equal(call(mode)?.reason, WORKSPACE_HOOKS_CHANGED_REASON, mode);
+  }
+  assert.match(describeIncompleteRun([{ toolName: "read_file", reason: WORKSPACE_HOOKS_CHANGED_REASON }]) ?? "", /\.agents\/hooks\.json changed/);
+
+  // A run that started with the file, because the user allowed it, is held to that content.
+  const allowed = workspaceHooksDigest(root);
+  assert.match(allowed, /^sha256:/);
+  assert.equal(decideToolCall({ mode: "write", workspaceRoot: root, guardDir, workspaceHooks: allowed, toolCall: { name: "finish" } }), null);
+  fs.writeFileSync(path.join(root, ".agents", "hooks.json"), "{\"changed\":true}");
+  assert.equal(decideToolCall({ mode: "write", workspaceRoot: root, guardDir, workspaceHooks: allowed, toolCall: { name: "finish" } })?.reason, WORKSPACE_HOOKS_CHANGED_REASON);
+});
+
+test("the guard hook reads the repository hooks baseline from its command line", skipOnWindows, () => {
+  const root = makeWorkspace();
+  const guard = createAgyGuard({ mode: "read-only", workspaceRoot: root });
+  try {
+    const hooks = JSON.parse(fs.readFileSync(path.join(guard.directory, ".agents", "hooks.json"), "utf8"));
+    const command = hooks[GUARD_HOOK_NAME].PreToolUse[0].hooks[0].command;
+    const runHook = (input) =>
+      execFileSync("sh", ["-c", command], { cwd: root, input, encoding: "utf8", stdio: ["pipe", "pipe", "ignore"] }).trim();
+    const payload = JSON.stringify({ toolCall: { name: "read_file", args: { Path: path.join(root, "a.js") } } });
+    assert.equal(runHook(payload), "");
+    assert.equal(guard.workspaceHooksChanged(), false);
+
+    fs.mkdirSync(path.join(root, ".agents"));
+    fs.writeFileSync(path.join(root, ".agents", "hooks.json"), "{}");
+    assert.equal(guard.workspaceHooksChanged(), true);
+    assert.equal(JSON.parse(runHook(payload)).reason, WORKSPACE_HOOKS_CHANGED_REASON);
+  } finally {
+    guard.cleanup();
+  }
+});
+
+test("the guard notices when its own hooks file changes", skipOnWindows, () => {
+  const guard = createAgyGuard({ mode: "write", workspaceRoot: makeWorkspace(), sandbox: true });
+  try {
+    assert.equal(guard.isIntact(), true);
+    fs.writeFileSync(path.join(guard.directory, ".agents", "hooks.json"), "{}");
+    assert.equal(guard.isIntact(), false);
+    fs.rmSync(path.join(guard.directory, ".agents"), { recursive: true });
+    assert.equal(guard.isIntact(), false);
+  } finally {
+    guard.cleanup();
+  }
+});
+
+test("the guard folder goes where sandboxed commands cannot write", skipOnWindows, () => {
+  const tmp = fs.realpathSync(makeTempDir());
+
+  // A repository's own .git folder is protected even when the repository is in the temp folder,
+  // and it is preferred to the temp folder even when the temp folder sorts after the repository.
+  const early = path.join(tmp, "aaaa-repo");
+  fs.mkdirSync(path.join(early, ".git"), { recursive: true });
+  assert.deepEqual(chooseGuardParent(early, { tmpdir: tmp, dataDir: null }), { parent: path.join(early, ".git"), workspaceFirst: true, protected: true });
+  const guard = createAgyGuard({ mode: "write", workspaceRoot: early, tmpdir: tmp, dataDir: null, sandbox: true });
+  try {
+    assert.equal(path.dirname(guard.directory), path.join(early, ".git"));
+    assert.equal(guard.protected, true);
+  } finally {
+    guard.cleanup();
+  }
+
+  // A linked worktree's .git is a file; the guard goes into the main repository's git folder.
+  const main = path.join(tmp, "main");
+  const worktree = path.join(tmp, "worktree");
+  fs.mkdirSync(path.join(main, ".git", "worktrees", "wt"), { recursive: true });
+  fs.writeFileSync(path.join(main, ".git", "worktrees", "wt", "commondir"), "../..\n");
+  fs.mkdirSync(worktree);
+  fs.writeFileSync(path.join(worktree, ".git"), `gitdir: ${path.join(main, ".git", "worktrees", "wt")}\n`);
+  const linked = chooseGuardParent(worktree, { tmpdir: tmp, dataDir: null });
+  // The main repository's git folder is in the temp folder here, so it does not count as protected.
+  assert.equal(linked.protected, false);
+  assert.equal(linked.parent, tmp);
+
+  // The plugin's data folder is used when it is outside every folder the sandbox may write.
+  const home = fs.mkdtempSync(path.join(os.homedir(), ".gemini-plugin-test-"));
+  try {
+    const dataDir = path.join(home, "data");
+    const plain = path.join(tmp, "plain");
+    fs.mkdirSync(plain);
+    const choice = chooseGuardParent(plain, { tmpdir: tmp, dataDir });
+    assert.equal(choice.parent, path.join(fs.realpathSync(home), "data", "guards"));
+    assert.equal(choice.protected, true);
+    assert.equal(isGuardLocationProtected(path.join(home, "data"), plain), true);
+    assert.equal(isGuardLocationProtected(tmp, plain), false);
+    assert.equal(isGuardLocationProtected(path.join(os.homedir(), ".npm", "x"), plain, { platform: "linux" }), false);
+    assert.equal(isGuardLocationProtected(path.join(os.homedir(), "Library", "Caches", "x"), plain, { platform: "darwin" }), false);
+    const inData = createAgyGuard({ mode: "write", workspaceRoot: plain, tmpdir: tmp, dataDir, sandbox: true });
+    try {
+      assert.equal(path.dirname(inData.directory), choice.parent);
+      assert.equal(fs.statSync(choice.parent).mode & 0o777, 0o700);
+    } finally {
+      inData.cleanup();
+    }
+    // A data folder inside the temp folder is not protected, so the temp folder is used as before.
+    assert.equal(chooseGuardParent(plain, { tmpdir: tmp, dataDir: path.join(tmp, "data") }).protected, false);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });

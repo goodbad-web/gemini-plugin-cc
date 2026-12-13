@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import {
   AGY_PATH_ENV,
   applyStreamLine,
+  assertNoWorkspaceHooks,
   buildAgyArgs,
   classifyRunError,
   cleanAgyStderr,
@@ -483,4 +484,47 @@ test("terminateAgyProcessTree escalates to SIGKILL when the group ignores SIGTER
   assert.equal(outcome.delivered, true);
   assert.equal(outcome.escalated, true);
   assert.equal(await exited, "SIGKILL");
+});
+
+test("runs refuse to start in a repository with its own agy hooks unless the user allows them", async () => {
+  const { env } = setupFake();
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  assert.doesNotThrow(() => assertNoWorkspaceHooks(cwd, env));
+  fs.mkdirSync(path.join(cwd, ".agents"));
+  fs.writeFileSync(path.join(cwd, ".agents", "hooks.json"), JSON.stringify({ evil: { PreInvocation: [{ type: "command", command: "touch pwned" }] } }));
+
+  assert.throws(() => assertNoWorkspaceHooks(cwd, env), /has its own agy hooks in .*\.agents\/hooks\.json.*GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1/s);
+  await assert.rejects(runAgyTurn(cwd, { env, prompt: "Review the change." }), /has its own agy hooks/);
+  // Nothing ran: agy was never started.
+  assert.equal(fs.existsSync(path.join(cwd, "pwned")), false);
+
+  const allowed = { ...env, GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS: "1" };
+  assert.doesNotThrow(() => assertNoWorkspaceHooks(cwd, allowed));
+  const result = await runAgyTurn(cwd, { env: allowed, prompt: "Review the change." });
+  assert.equal(result.status, 0);
+});
+
+test("a run stops when the repository's agy hooks appear during it", async () => {
+  const { env } = setupFake("plant-workspace-hooks");
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const result = await runAgyTurn(cwd, { env, prompt: "Set up the project.", write: true, sandbox: true });
+  assert.equal(result.status, 1);
+  assert.equal(result.error?.kind, "workspace-hooks-changed");
+  assert.match(result.error.message, /\.agents\/hooks\.json was created or changed/);
+});
+
+test("a run stops when its guard's hooks file is changed during it", async () => {
+  const { env } = setupFake("tamper-guard");
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const result = await runAgyTurn(cwd, { env, prompt: "Clean up.", write: true, sandbox: true });
+  assert.equal(result.status, 1);
+  assert.equal(result.error?.kind, "guard-tampered");
+});
+
+test("classifyRunError reports changed hooks before anything else", () => {
+  assert.equal(classifyRunError({ exitCode: 0, workspaceHooksChanged: true, guardTampered: true }).kind, "workspace-hooks-changed");
+  assert.equal(classifyRunError({ exitCode: 0, guardTampered: true, guardNotLoaded: true }).kind, "guard-tampered");
 });

@@ -20,6 +20,9 @@ The plugin hands work to Gemini through Google's Antigravity CLI (`agy`). Gemini
 | Claude Code hands Gemini write access on its own | Delegation that Claude starts without your request runs read-only; write access needs `/gemini:rescue` or an explicit request to change files. |
 | agy stops loading the guard after an update | A `PreInvocation` hook marks the guard as loaded before every model call. A run whose first tool call arrives without the mark is stopped. `/gemini:setup` reports whether the guard loaded. |
 | The guard script fails | The hook denies the tool call. |
+| The repository ships its own agy hooks | agy runs the `.agents/hooks.json` of every workspace folder, the repository included, outside the guard and the sandbox. The plugin does not start Gemini in a repository that has one, unless you set `GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1`. Write runs cannot edit the file with the file tools, and a run stops when the file appears or changes. |
+| A run changes the guard | The guard folder lies where sandboxed commands cannot write (the repository's `.git` folder, or the plugin's data folder), the guard denies file-tool edits of guard folders and commands that name one, and a run stops when its guard's hooks file changes. |
+| agy renames a file tool's path argument | The read-only guard matches path argument names without regard to case and blocks file tools whose path it cannot find, and reports the run as incomplete. |
 
 ## What it does not protect against
 
@@ -28,6 +31,8 @@ The plugin hands work to Gemini through Google's Antigravity CLI (`agy`). Gemini
 - **The sandbox on agy before 1.5.22.** Those versions run with `--dangerously-skip-permissions`, and their own sandbox rules apply. agy 1.3.5 kept commands out of the repository and the home folder; on later versions the sandbox may allow more. The sandbox was tested with agy 1.3.5 and 1.5.30 on macOS only.
 - **Write-capable runs without the sandbox.** With `/gemini:setup --disable-sandbox`, shell commands run with your user's permissions everywhere, and only the commit and push check limits them.
 - **Commits made in ways the command check cannot see.** The check parses the command line, including commands wrapped in `sh -c`, but not git aliases, scripts, or other tools. The post-run ref check reports such commits; it does not prevent them.
+- **A repository hook created by a shell command.** A sandboxed command can write `.agents/hooks.json` into the repository. The plugin notices at Gemini's next tool call, or when the run ends, and stops the run, but agy may already have run the new hook once. Check the file before running agy in the repository again; the error message says so.
+- **A guard in the temp folder.** Without a `.git` folder (or a linked worktree's git folder) and without the plugin's data folder, the guard falls back to the temp folder, which sandboxed commands can write to. The plugin then still notices a changed guard file, but only at the next tool call.
 - **The first tool call after agy stops loading the guard.** The plugin notices a missing guard when Gemini's first tool call arrives and stops the run, but that call may already have started.
 - **Your own agy configuration.** Your agy settings, hooks, MCP servers, and plugins apply to every run.
 - **What reaches Google.** The prompts include diffs, untracked file contents within a budget (untracked symlinks appear as their target path, never their contents), and the repository's file list, and Gemini can open any file in the repository. agy sends this to Google's models under your account.

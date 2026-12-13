@@ -26,7 +26,7 @@ export const FAKE_MODELS = [
 /**
  * Installs a fake `agy` executable that speaks the headless stream-json protocol of agy 1.3.5.
  * Like agy, it runs the PreToolUse hooks it finds in `--add-dir` folders before each tool call,
- * and without --dangerously-skip-permissions it ends the turn when a tool needs approval.
+ * and without --dangerously-skip-permissions or the proceed-in-sandbox setting it ends the turn when a tool needs approval.
  *
  * Behaviors:
  * - "ok": answers prompts based on their content.
@@ -55,6 +55,7 @@ export const FAKE_MODELS = [
  * - "web-fetch": fetches a URL with read_url_content.
  * - "partial-json-error": starts a JSON answer, then fails the turn.
  * - "delayed": waits two seconds before it answers like "ok".
+ * - "early-settings": reports agy 1.5.21, which offers --settings.
  * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
  */
 export function installFakeAgy(binDir, behavior = "ok") {
@@ -101,7 +102,7 @@ function flagValue(args, name) {
 const args = process.argv.slice(2);
 
 if (args.includes("--version")) {
-  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : BEHAVIOR === "gemini-4" ? "1.5.24\\n" : "1.3.5\\n");
+  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : BEHAVIOR === "gemini-4" ? "1.5.24\\n" : BEHAVIOR === "early-settings" ? "1.5.21\\n" : "1.3.5\\n");
   process.exit(0);
 }
 
@@ -110,7 +111,7 @@ if (args.includes("--help")) {
   if (BEHAVIOR !== "old-version") {
     flags.push("--add-dir", "--json-schema");
   }
-  if (BEHAVIOR === "gemini-4") {
+  if (BEHAVIOR === "gemini-4" || BEHAVIOR === "early-settings") {
     flags.push("--settings", "--resume");
   }
   process.stdout.write("Usage of agy:\\n" + flags.map((flag) => "  " + flag + "   description").join("\\n") + "\\n");
@@ -137,7 +138,7 @@ if (!resumeId) {
   state.nextConversation += 1;
 }
 const addDirs = flagValues(args, "--add-dir");
-const skipPermissions = args.includes("--dangerously-skip-permissions");
+const skipPermissions = args.includes("--dangerously-skip-permissions") || JSON.parse(flagValue(args, "--settings") || "{}").toolPermission === "proceed-in-sandbox";
 state.invocations.push({
   args,
   prompt,

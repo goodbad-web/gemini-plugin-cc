@@ -9,8 +9,10 @@
  * that needs approval (file edits, shell commands) and reports it in `denied_actions`. agy 1.5.7
  * and later default to an Auto mode that approves workspace edits and vetted commands without
  * asking, so read-only runs also pass READ_ONLY_SETTINGS when agy offers `--settings`.
- * Write-capable runs pass --dangerously-skip-permissions. Both kinds of run also get the
- * plugin's tool guard (see agy-guard.mjs), which agy consults before its own checks.
+ * Write-capable runs pass sandboxedWriteSettings, which approves commands only inside agy's
+ * sandbox, or --dangerously-skip-permissions when the sandbox is off or agy is older than 1.5.22.
+ * Both kinds of run also get the plugin's tool guard (see agy-guard.mjs), which agy consults
+ * before its own checks.
  *
  * @typedef {((update: string | {
  *   message: string,
@@ -30,7 +32,7 @@ import readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { createAgyGuard, GUARD_DIR_ENV, guardWorkspaceNote } from "./agy-guard.mjs";
+import { createAgyGuard, GUARD_DIR_ENV, guardWorkspaceNote, isInside, realpathLoose, temporaryRoots } from "./agy-guard.mjs";
 import { readJsonFile } from "./fs.mjs";
 import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
 
@@ -85,6 +87,11 @@ export const READ_ONLY_SETTINGS = Object.freeze({
   toolPermission: "request-review",
   permissions: { allow: [], ask: ["write_file(*)", "command(*)"] }
 });
+// Before this version, sandboxed commands did not start when a file rule had a relative path, such
+// as write_file(.).
+const MIN_WRITE_SETTINGS_VERSION = "1.5.22";
+// Package caches that installs and builds write to, outside the repository.
+const WRITABLE_CACHES = Object.freeze({ darwin: [".npm", "Library/Caches"], linux: [".npm", ".cache"] });
 const MAX_STDERR_CHARS = 64 * 1024;
 const MAX_NON_JSON_LINES = 40;
 const TERMINATE_GRACE_MS = 2000;
@@ -154,6 +161,17 @@ export function parseAgyVersion(text) {
   return match ? match[1] : null;
 }
 
+function versionAtLeast(version, minimum) {
+  const parts = (text) => String(text ?? "").split("-")[0].split(".").map(Number);
+  const [left, right] = [parts(version), parts(minimum)];
+  for (let index = 0; index < right.length; index += 1) {
+    if (left[index] !== right[index]) {
+      return left[index] > right[index];
+    }
+  }
+  return true;
+}
+
 function isExecutableFile(filePath) {
   try {
     fs.accessSync(filePath, fs.constants.X_OK);
@@ -220,11 +238,13 @@ export function getAgyAvailability(cwd, options = {}) {
         detail: `agy ${version}; missing ${missingFlags.join(", ")}. Update it with \`agy update\`.`
       };
     } else {
+      const supportsSettings = /(^|\s)--settings\b/m.test(helpText);
       result = {
         available: true,
         version,
         path: binary,
-        supportsSettings: /(^|\s)--settings\b/m.test(helpText),
+        supportsSettings,
+        supportsWriteSettings: supportsSettings && versionAtLeast(version, MIN_WRITE_SETTINGS_VERSION),
         detail: `agy ${version} at ${binary}`
       };
     }
@@ -283,7 +303,7 @@ export function describeSandbox(config = {}, platform = process.platform) {
     ? {
         enabled: true,
         label: "agy --sandbox",
-        detail: "Write-capable runs pass `--sandbox`, which turns on agy's terminal restrictions for the commands Gemini runs."
+        detail: "Write-capable runs use agy's terminal sandbox. On agy 1.5.22 and later, commands can only write to the repository, temp folders, and package caches."
       }
     : {
         enabled: false,
@@ -294,8 +314,46 @@ export function describeSandbox(config = {}, platform = process.platform) {
 
 export function describeWeb(config = {}) {
   return config.web === false
-    ? { enabled: false, label: "off for write runs", detail: "Write-capable runs cannot use web, browser, or MCP tools. Shell commands keep network access." }
+    ? { enabled: false, label: "off for write runs", detail: "Write-capable runs cannot use web, browser, or MCP tools. On agy 1.5.22 and later, sandboxed shell commands have no network access either." }
     : { enabled: true, label: "on for write runs", detail: "Write-capable runs can use web, browser, and MCP tools. Read-only runs never can." };
+}
+
+/** The git folder of a linked worktree or submodule, which lies outside `workspaceRoot`. */
+function externalGitDir(workspaceRoot) {
+  const result = runCommand("git", ["rev-parse", "--git-common-dir"], { cwd: workspaceRoot, shell: false });
+  const output = result.status === 0 ? result.stdout.trim() : "";
+  if (!output) {
+    return null;
+  }
+  const directory = realpathLoose(path.resolve(workspaceRoot, output));
+  return isInside(realpathLoose(workspaceRoot), directory) ? null : directory;
+}
+
+/**
+ * Session settings for sandboxed write runs on agy 1.5.22 and later. They replace
+ * --dangerously-skip-permissions, which on agy 1.5 also opens the sandbox to writes in the home
+ * folder and lets the model run commands outside the sandbox. agy applies the `write_file` and
+ * `read_file` rules to sandboxed commands too, and `read_url` gives them network access.
+ * `allowNonWorkspaceAccess` only lets the file tools read elsewhere, as they could before; without
+ * it such a read ends the run.
+ */
+export function sandboxedWriteSettings(workspaceRoot, { web = true, env = process.env, platform = process.platform } = {}) {
+  const home = env.HOME || os.homedir();
+  const writable = [".", ...temporaryRoots(), ...(WRITABLE_CACHES[platform] ?? []).map((cache) => realpathLoose(path.join(home, cache)))];
+  const gitDir = externalGitDir(workspaceRoot);
+  return {
+    agentMode: "",
+    allowNonWorkspaceAccess: true,
+    enableTerminalSandbox: true,
+    toolPermission: "proceed-in-sandbox",
+    permissions: {
+      allow: [
+        ...writable.map((target) => `write_file(${target})`),
+        ...(gitDir ? [`read_file(${gitDir})`] : []),
+        ...(web ? ["read_url(*)", "execute_url(*)", "mcp(*)"] : [])
+      ]
+    }
+  };
 }
 
 /** Builds the agy argument vector for one headless run. */
@@ -310,7 +368,11 @@ export function buildAgyArgs(options = {}) {
     "--disable-slash-commands"
   ];
   if (options.write) {
-    args.push("--dangerously-skip-permissions");
+    if (options.sandbox && options.writeSettings) {
+      args.push("--settings", JSON.stringify(options.writeSettings));
+    } else {
+      args.push("--dangerously-skip-permissions");
+    }
     if (options.sandbox) {
       args.push("--sandbox");
     }
@@ -705,7 +767,7 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
     if (!finalMessage && deniedActions.length > 0) {
       const denied = describeDenied(deniedActions);
       return write
-        ? { kind: "denied", message: `agy denied ${denied} by one of your permission rules, and the run stopped without an answer.` }
+        ? { kind: "denied", message: `agy denied ${denied}, which the sandbox settings or one of your permission rules do not allow, and the run stopped without an answer.` }
         : {
             kind: "read-only-denied",
             message: `Gemini tried to use ${denied}, which this read-only run does not allow, and stopped without an answer. Retry, or rerun it as a write-capable task.`
@@ -872,7 +934,7 @@ export async function runAgyTurn(cwd, options = {}) {
   const onProgress = options.onProgress ?? null;
   const write = Boolean(options.write);
   const guardMode = write ? (options.web === false ? "write-offline" : "write") : "read-only";
-  const guard = options.guard === false ? null : createAgyGuard({ mode: guardMode, workspaceRoot: cwd });
+  const guard = options.guard === false ? null : createAgyGuard({ mode: guardMode, workspaceRoot: cwd, sandbox: write && Boolean(options.sandbox) });
   const workspaceNote = guardWorkspaceNote(guard);
   const prompt = workspaceNote ? `${basePrompt}\n\n${workspaceNote}` : basePrompt;
   const args = buildAgyArgs({
@@ -883,6 +945,7 @@ export async function runAgyTurn(cwd, options = {}) {
     resumeConversationId: options.resumeConversationId ?? null,
     jsonSchemaPath: options.jsonSchemaPath ?? null,
     readOnlySettings: !write && Boolean(availability.supportsSettings),
+    writeSettings: write && options.sandbox && availability.supportsWriteSettings ? sandboxedWriteSettings(cwd, { web: options.web !== false, env }) : null,
     addDirs: guard ? [guard.directory] : []
   });
 
@@ -1046,7 +1109,7 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   if (write && options.sandbox && finished.sandboxDeniedCommands.length > 0) {
     const commands = [...new Set(finished.sandboxDeniedCommands)].slice(0, 3).map((command) => `\`${shorten(command, 60)}\``);
     warnings.push(
-      `${finished.sandboxDeniedCommands.length} shell command(s) failed with "Operation not permitted" (${commands.join(", ")}), most likely because agy's sandbox blocked them: it protects .git and private folders such as ~/Library/Application Support, and on agy 1.3 the whole repository. If Gemini's commands need that access here, run \`/gemini:setup --disable-sandbox\` for this repository.`
+      `${finished.sandboxDeniedCommands.length} shell command(s) failed with "Operation not permitted" (${commands.join(", ")}), most likely because agy's sandbox blocked them: it protects .git and most places outside the repository, and on agy 1.3 the repository too. If Gemini's commands need that access here, run \`/gemini:setup --disable-sandbox\` for this repository.`
     );
   }
   if (guard && !guardLoaded && !error && finished.result) {

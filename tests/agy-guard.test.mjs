@@ -115,6 +115,35 @@ test("the guard covers the tool names of Gemini 4 models", () => {
   }
 });
 
+test("sandboxed write runs may not take a command out of the sandbox", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const bypass = (sandbox, BypassSandbox) =>
+    decideToolCall({ mode: "write", workspaceRoot: root, guardDir, sandbox, toolCall: { name: "run_command", args: { CommandLine: "npm test", BypassSandbox } } });
+
+  assert.match(bypass(true, true).reason, /cannot leave the sandbox/);
+  assert.match(bypass(true, "true").reason, /cannot leave the sandbox/);
+  assert.equal(bypass(true, false), null);
+  assert.equal(bypass(true, undefined), null);
+  // With the sandbox off there is nothing to bypass.
+  assert.equal(bypass(false, true), null);
+});
+
+test("the guard hook command tells the hook when the sandbox is on", skipOnWindows, () => {
+  for (const sandbox of [true, false]) {
+    const guard = createAgyGuard({ mode: "write", workspaceRoot: makeWorkspace(), sandbox });
+    try {
+      const hooks = JSON.parse(fs.readFileSync(path.join(guard.directory, ".agents", "hooks.json"), "utf8"));
+      const command = hooks[GUARD_HOOK_NAME].PreToolUse[0].hooks[0].command;
+      const input = JSON.stringify({ toolCall: { name: "run_command", args: { CommandLine: "ls", BypassSandbox: true } } });
+      const output = execFileSync("sh", ["-c", command], { input, encoding: "utf8" }).trim();
+      assert.equal(output !== "" && JSON.parse(output).decision === "deny", sandbox);
+    } finally {
+      guard.cleanup();
+    }
+  }
+});
+
 test("both modes may use agy's own folder for the current conversation", () => {
   const root = makeWorkspace();
   const guardDir = fs.realpathSync(makeTempDir());

@@ -208,7 +208,7 @@ It also manages three per-repository switches:
 /gemini:setup --disable-web
 ```
 
-`--disable-web` turns off web, browser, and MCP tools for write-capable runs in the repository; read-only runs never have them.
+`--disable-web` turns off web, browser, and MCP tools for write-capable runs in the repository, and network access for sandboxed shell commands on agy 1.5.22 and later; read-only runs never have them.
 
 When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini review of Claude's last turn against the current working tree. If that review finds issues, the stop is blocked so Claude can address them first. To keep the gate from trapping a session:
 
@@ -275,7 +275,7 @@ agy runs in its own process group led by a small runner, [`scripts/agy-runner.mj
 agy has no per-run permission policy, but it runs `PreToolUse` hooks from a `.agents/hooks.json` in each workspace folder, before its own permission checks. For every run the plugin writes such a file into a temporary folder, passes that folder to agy with `--add-dir`, and removes it when the run ends. The hook calls [`scripts/agy-guard-hook.mjs`](plugins/gemini/scripts/agy-guard-hook.mjs), which denies a tool call with a reason or leaves it to agy. Gemini sees the reason and continues.
 
 - **Read-only runs** may only view files inside the repository. Everything else is denied: file edits, shell commands, web and browser tools, MCP tools, subagents, and reading outside the repository.
-- **Write-capable runs** may not run `git commit` or `git push`, use file tools to edit files outside the repository and the temp folders or inside `.git`, or start subagents, which report back only after a headless run has ended.
+- **Write-capable runs** may not run `git commit` or `git push`, use file tools to edit files outside the repository and the temp folders or inside `.git`, take commands out of agy's sandbox when it is on, or start subagents, which report back only after a headless run has ended.
 
 The guard also covers subagents' tool calls, and it lets agy read and write its own notes for the current conversation under `~/.gemini/antigravity-cli/brain`.
 
@@ -299,21 +299,26 @@ The plugin also compares the git state before and after a read-only run and warn
 
 ### Write-capable runs
 
-Rescue runs with `--write` (the default for `/gemini:rescue`) pass `--dangerously-skip-permissions`, so Gemini can edit files and run commands without prompts. The tool guard applies, and the prompt tells Gemini to leave its changes uncommitted.
+Rescue runs with `--write` (the default for `/gemini:rescue`) can edit files and run commands without prompts. The tool guard applies, and the prompt tells Gemini to leave its changes uncommitted.
 
-Web, browser, and MCP tools are available in write-capable runs unless `/gemini:setup --disable-web` turned them off for the repository. The switch does not cut network access for shell commands: agy's sandbox leaves the network on, so a command such as `curl` still works.
+With the sandbox on and agy 1.5.22 or later, the plugin passes session settings that approve commands only inside the sandbox (`"toolPermission": "proceed-in-sandbox"`). With the sandbox off, or on an older agy, it passes `--dangerously-skip-permissions`. On agy 1.5.30 that flag also opens the sandbox to writes in your home folder and lets Gemini run commands outside it, so the plugin avoids it when it can. With the session settings, an `ask` rule in your own agy settings can act as a denial, because headless agy cannot ask.
+
+Web, browser, and MCP tools are available in write-capable runs unless `/gemini:setup --disable-web` turned them off for the repository. In the sandbox the switch also cuts network access for shell commands on agy 1.5.22 and later, so `curl` and `npm install` fail. Otherwise shell commands keep network access.
 
 ### Sandbox
 
-On macOS and Linux, write-capable runs also pass `--sandbox`, which turns on agy's terminal sandbox for the shell commands Gemini runs. With agy 1.5.30 on macOS, sandboxed commands:
+On macOS and Linux, write-capable runs use agy's terminal sandbox (`--sandbox`) for the shell commands Gemini runs. With agy 1.5.30 on macOS, sandboxed commands:
 
-- cannot write to the repository's `.git`, so `git commit` fails even without the guard;
-- can write to the rest of the repository and to temp folders, so builds that write there can run;
-- **can also write outside the repository**, for example create files directly in your home folder;
-- cannot open private folders such as `~/.ssh`, `~/.config`, and `~/Library/Application Support`, but can read other files in your home folder;
-- keep network access.
+- can write to the repository except `.git`, so `git commit` fails even without the guard;
+- can write to temp folders and the package caches `~/.npm` and `~/Library/Caches` (`~/.cache` on Linux);
+- cannot write anywhere else, including your home folder;
+- cannot read most of your home folder, for example `~/.zshrc`, `~/.ssh`, or `~/Documents`, apart from developer tools such as `~/.local/bin` and settings such as `~/.gitconfig`;
+- have network access unless the web is turned off for the repository;
+- cannot leave the sandbox: the tool guard denies Gemini's requests to run a command outside it.
 
-Gemini's own file tools are not sandboxed; the tool guard limits where they write. agy 1.3.5 was stricter: sandboxed commands could not write to the repository or read the home folder, so builds and installs failed there. When shell commands fail with "Operation not permitted", the run's warnings point to the switch below. Turn it off for a repository with `/gemini:setup --disable-sandbox`; commands then run with your user's permissions, and the guard's commit and push check is their only limit.
+In a linked git worktree, commands can also read the main checkout's `.git`, so `git status` and `git diff` work. These limits were not tested on Linux. agy 1.3.5 was stricter: sandboxed commands could not write to the repository, so builds and installs failed there.
+
+Gemini's own file tools are not sandboxed; the tool guard limits where they write, and in write-capable runs they can read files anywhere. When shell commands fail with "Operation not permitted", for example because a build writes to a cache such as `~/.cargo`, the run's warnings point to the switch below. Turn the sandbox off for a repository with `/gemini:setup --disable-sandbox`; commands then run with your user's permissions, and the guard's commit and push check is their only limit.
 
 Read-only runs do not pass `--sandbox`, because they cannot run commands.
 
@@ -325,7 +330,7 @@ Read-only runs do not pass `--sandbox`, because they cannot run commands.
 | Runtime | Codex app-server and broker | one headless `agy` process per job |
 | Reviews | Codex's built-in reviewer | the plugin's review prompt with agy's `--json-schema`, same JSON review schema |
 | Read-only limits | Codex sandbox policy | plugin tool guard plus agy's headless permission checks |
-| Write-capable runs | Codex workspace-write sandbox | `--dangerously-skip-permissions`, the tool guard, and agy's `--sandbox` |
+| Write-capable runs | Codex workspace-write sandbox | the tool guard and agy's terminal sandbox |
 | Session transfer | `/codex:transfer` | not available |
 
 - There is no `/gemini:transfer`.
@@ -352,7 +357,7 @@ It is a fork of it with the same commands and job workflow, but it calls Gemini 
 
 ### Can Gemini change my files, commit, or push?
 
-Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository and temp folders. Shell commands can still write elsewhere; see [Sandbox](#sandbox). The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
+Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository and temp folders. agy's sandbox limits where shell commands write; see [Sandbox](#sandbox). The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
 
 ### What does the plugin send to Google?
 
@@ -381,7 +386,7 @@ Yes. `/gemini:result` prints the conversation ID and an `agy --conversation <id>
 
 ### Can reviews run commands such as `grep` or the tests?
 
-No. Headless agy only runs shell commands with `--dangerously-skip-permissions`, which also lifts agy's own refusal of file edits; the tool guard would then be the only thing keeping a review read-only, and the guard is only confirmed loaded at the first tool call. Reviews therefore view files only, and the plugin gives Gemini the diff and the repository's file list instead. Use `/gemini:rescue` when Gemini should run tests.
+No. Letting headless agy run shell commands would also lift agy's own refusal of file edits; the tool guard would then be the only thing keeping a review read-only, and the guard is only confirmed loaded at the first tool call. Reviews therefore view files only, and the plugin gives Gemini the diff and the repository's file list instead. Use `/gemini:rescue` when Gemini should run tests.
 
 ### Is there a `/gemini:transfer` like `/codex:transfer`?
 
@@ -420,7 +425,7 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `agy cannot use this model` | Your account or plan does not offer the model, for example Gemini 4 on a plan without it. The message lists the models agy offers when agy names them; `--model pro` and `--model flash` fall back to them. |
 | `agy lists no Gemini 4 model` (from `/gemini:setup`) | Update agy with `agy update`. If Gemini 4 still does not appear, your account or plan does not offer it. |
 | `agy did not load the plugin's tool guard` | The installed agy no longer loads the guard. Update the plugin, and report your agy version if that does not help. |
-| `shell command(s) failed with "Operation not permitted"` | agy's sandbox blocked the command. It protects `.git` and private folders such as `~/Library/Application Support`, and on agy 1.3 the whole repository. Run `/gemini:setup --disable-sandbox` if Gemini's commands need that access. |
+| `shell command(s) failed with "Operation not permitted"` | agy's sandbox blocked the command. It protects `.git` and most places outside the repository, and on agy 1.3 the repository too. Run `/gemini:setup --disable-sandbox` if Gemini's commands need that access. |
 | `Gemini did not return valid structured JSON` | The review model answered in prose. Rerun the review, or pick another model with `--model`. |
 | `... is still running: this command stopped following it` | The run took longer than the command waits. Use the `/gemini:status <id> --wait` and `/gemini:result <id>` commands the message lists; see [Long runs](#long-runs). |
 
@@ -438,7 +443,7 @@ npm run build
 
 `npm test` uses a fake `agy` executable that speaks agy's stream-json protocol and runs the guard's hooks, and makes no network calls. `npm run build` type-checks the runtime scripts. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release process and [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.
 
-`npm run test:live` checks the agy behavior the plugin relies on against the real agy: hook discovery, guard denials, the liveness marker, the sandbox, structured output, resume, and error shapes. It sends about seven short prompts that count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`. agy counts quota per model, so `GEMINI_PLUGIN_LIVE_MODEL` can point it at another model:
+`npm run test:live` checks the agy behavior the plugin relies on against the real agy: hook discovery, guard denials, the liveness marker, the sandbox, structured output, resume, and error shapes. It sends about nine short prompts that count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`. agy counts quota per model, so `GEMINI_PLUGIN_LIVE_MODEL` can point it at another model:
 
 ```bash
 GEMINI_PLUGIN_LIVE=1 GEMINI_PLUGIN_LIVE_MODEL=claude-sonnet-4-6 npm run test:live

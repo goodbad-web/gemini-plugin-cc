@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -24,10 +25,11 @@ import {
   resolveAgyBinary,
   resolveModelAlias,
   runAgyTurn,
+  sandboxedWriteSettings,
   terminateAgyProcessTree
 } from "../plugins/gemini/scripts/lib/agy.mjs";
 import { buildEnv, FAKE_MODELS, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
-import { makeTempDir } from "./helpers.mjs";
+import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
 function setupFake(behavior = "ok") {
   const binDir = makeTempDir();
@@ -72,6 +74,42 @@ test("write args skip permissions and add the sandbox, model, effort, resume, sc
     "/guard"
   ]);
   assert.equal(buildAgyArgs({ write: true, sandbox: false }).includes("--sandbox"), false);
+
+  // With session settings, a sandboxed run does not skip permissions. Without the sandbox it must.
+  const writeSettings = { toolPermission: "proceed-in-sandbox" };
+  assert.deepEqual(buildAgyArgs({ write: true, sandbox: true, writeSettings }).slice(7), ["--settings", JSON.stringify(writeSettings), "--sandbox"]);
+  assert.deepEqual(buildAgyArgs({ write: true, sandbox: false, writeSettings }).slice(7), ["--dangerously-skip-permissions"]);
+});
+
+test("sandboxed write settings allow the repository, temp folders, and package caches only", () => {
+  const base = fs.realpathSync(makeTempDir());
+  const repo = path.join(base, "repo");
+  fs.mkdirSync(repo);
+  initGitRepo(repo);
+  run("git", ["commit", "--allow-empty", "-m", "init"], { cwd: repo });
+  const home = path.join(base, "home");
+  const env = { HOME: home };
+
+  const settings = sandboxedWriteSettings(repo, { env, platform: "darwin" });
+  assert.equal(settings.toolPermission, "proceed-in-sandbox");
+  assert.equal(settings.enableTerminalSandbox, true);
+  assert.equal(settings.agentMode, "");
+  assert.equal(settings.allowNonWorkspaceAccess, true);
+  const { allow } = settings.permissions;
+  for (const rule of ["write_file(.)", `write_file(${fs.realpathSync(os.tmpdir())})`, `write_file(${home}/.npm)`, `write_file(${home}/Library/Caches)`, "read_url(*)"]) {
+    assert.ok(allow.includes(rule), `${rule} in ${allow.join(", ")}`);
+  }
+  assert.equal(allow.some((rule) => rule.startsWith("command(") || rule.startsWith("read_file(") || rule === `write_file(${home})`), false);
+  assert.ok(sandboxedWriteSettings(repo, { env, platform: "linux" }).permissions.allow.includes(`write_file(${home}/.cache)`));
+
+  // Without the web, sandboxed commands get no network either.
+  const offline = sandboxedWriteSettings(repo, { env, web: false }).permissions.allow;
+  assert.equal(offline.some((rule) => /^(read_url|execute_url|mcp)\(/.test(rule)), false);
+
+  // git in a linked worktree reads the main checkout's .git, which lies outside the worktree.
+  const worktree = path.join(base, "worktree");
+  run("git", ["worktree", "add", worktree], { cwd: repo });
+  assert.ok(sandboxedWriteSettings(worktree, { env }).permissions.allow.includes(`read_file(${path.join(repo, ".git")})`));
 });
 
 test("stream parsing keeps the answer, conversation, edits, guard blocks, and denied actions", () => {

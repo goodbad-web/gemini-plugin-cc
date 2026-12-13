@@ -604,8 +604,16 @@ test("on macOS and Windows the guard denies .git and settings paths in any case"
     assert.match(edit(platform, path.join(root, ".Agents", "Hooks.json"))?.reason ?? "allowed", /hooks\.json are blocked/, platform);
     assert.match(edit(platform, path.join(root, ".Claude", "Settings.json"))?.reason ?? "allowed", /\.claude\/settings\.json are blocked/, platform);
   }
-  // On Linux those are different folders from .git, so they are ordinary repository files.
-  assert.equal(edit("linux", path.join(root, ".GIT", "hooks", "pre-commit")), null);
+  // On a case-sensitive file system `.GIT` is a different folder from .git, and Linux treats it as
+  // an ordinary repository file. On a case-insensitive one, such as macOS by default, the path
+  // resolves to the real .git folder, so it is denied whatever the platform.
+  const caseSensitive = !fs.existsSync(path.join(root, ".GIT"));
+  const linux = edit("linux", path.join(root, ".GIT", "hooks", "pre-commit"));
+  if (caseSensitive) {
+    assert.equal(linux, null);
+  } else {
+    assert.match(linux?.reason ?? "allowed", /inside \.git are blocked/);
+  }
 });
 
 test("write runs cannot edit Claude Code's hook and MCP settings with file tools", () => {

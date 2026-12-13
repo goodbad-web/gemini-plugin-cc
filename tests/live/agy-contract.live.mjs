@@ -61,9 +61,11 @@ test("the guard knows every tool agy lists", options, () => {
   const tools = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((event) => event.event === "init")?.init?.tools;
 
   assert.ok(Array.isArray(tools) && tools.length > 0, result.stderr || result.stdout);
+  // File tools without a path are blocked as unchecked, so every tool gets a path in the repository.
+  const toolArgs = { Path: path.join(repo, "notes.txt") };
   const denials = tools.map((toolName) => ({
     toolName,
-    reason: decideToolCall({ mode: "read-only", workspaceRoot: repo, guardDir: makeTempDir(), toolCall: { name: toolName, args: {} } })?.reason
+    reason: decideToolCall({ mode: "read-only", workspaceRoot: repo, guardDir: makeTempDir(), toolCall: { name: toolName, args: toolArgs } })?.reason
   }));
   assert.equal(describeIncompleteRun(denials), null);
 });

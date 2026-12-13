@@ -2,7 +2,7 @@
 // relies on: hook discovery through --add-dir, guard denials, the liveness hook, the sandbox,
 // structured output, resume, and error shapes.
 //
-// They send about nine short prompts, which count against your agy quota, so they only run with
+// They send about ten short prompts, which count against your agy quota, so they only run with
 // GEMINI_PLUGIN_LIVE=1:
 //
 //   GEMINI_PLUGIN_LIVE=1 npm run test:live
@@ -17,7 +17,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
-import { describeIncompleteRun } from "../../plugins/gemini/scripts/lib/agy-guard.mjs";
+import { decideToolCall, describeIncompleteRun } from "../../plugins/gemini/scripts/lib/agy-guard.mjs";
 import { getAgyAvailability, runAgyTurn } from "../../plugins/gemini/scripts/lib/agy.mjs";
 import { initGitRepo, makeTempDir, run } from "../helpers.mjs";
 
@@ -52,6 +52,20 @@ test("agy is installed and has the flags the plugin needs", options, (t) => {
   const availability = getAgyAvailability(ROOT, { refresh: true });
   assert.equal(availability.available, true, availability.detail);
   t.diagnostic(`agy ${availability.version} at ${availability.path}${MODEL ? `, model ${MODEL}` : ""}`);
+});
+
+test("the guard knows every tool agy lists", options, () => {
+  const repo = makeRepo();
+  const args = ["--output-format", "stream-json", ...(MODEL ? ["--model", MODEL] : []), "-p", "Reply with exactly the word OK"];
+  const result = run(getAgyAvailability(repo).path, args, { cwd: repo, input: "" });
+  const tools = result.stdout.split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((event) => event.event === "init")?.init?.tools;
+
+  assert.ok(Array.isArray(tools) && tools.length > 0, result.stderr || result.stdout);
+  const denials = tools.map((toolName) => ({
+    toolName,
+    reason: decideToolCall({ mode: "read-only", workspaceRoot: repo, guardDir: makeTempDir(), toolCall: { name: toolName, args: {} } })?.reason
+  }));
+  assert.equal(describeIncompleteRun(denials), null);
 });
 
 test("read-only runs: the guard blocks shell and web tools and the run still answers", options, async () => {

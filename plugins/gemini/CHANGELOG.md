@@ -4,6 +4,7 @@
 
 - `/gemini:setup --default-model neon:high` saves the model and effort for runs that name none, in every repository. Reviews, rescues, and a review gate without its own model use it. `--default-model default` goes back to agy's own default, and `/gemini:setup` shows the saved value and warns when agy does not list the model.
 - A leading `<model>:<effort>` picks both for one run, for example `/gemini:review neon:high` or `/gemini:rescue flash:low investigate the flaky test`; `:xhigh` changes only the effort. Only the first word counts, and only with a colon, so ordinary task text is not mistaken for a model. `--model` and `--review-gate-model` accept the same form, and `--model` with `--effort` still works.
+- The tool guard knows all the built-in tools agy 1.5.30 lists. Before, `/gemini:setup --disable-web` did not block `execute_browser_javascript`, `click_browser_pixel`, and four similar browser, marketplace, and account tools, and a read-only run that called one of eleven tools was reported as incomplete. agy did not offer these tools to the models tried (Gemini 4 and Claude Sonnet 5.5), so no run is known to have been affected.
 - `--review-gate-model` without an effort now drops the gate's saved effort, because the new model may not accept it.
 
 ## 1.2.0

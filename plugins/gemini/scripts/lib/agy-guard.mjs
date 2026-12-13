@@ -44,15 +44,16 @@ const STALE_GUARD_AGE_MS = 24 * 60 * 60 * 1000;
 // agy 1.5 gives Gemini 4 models read_file, write_file, and edit_file. agy 1.3 used view_file,
 // write_to_file, and the other names. Keep both.
 const READ_ONLY_TOOLS = new Set(["read_file", "view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait", "wait_5_seconds", "list_permissions", "update_steps"]);
-const NETWORK_TOOLS = new Set(["read_url_content", "search_web", "open_browser_url", "read_browser_page", "list_browser_pages", "call_mcp_tool", "read_resource", "list_resources"]);
+const NETWORK_TOOLS = new Set(["read_url_content", "search_web", "open_browser_url", "read_browser_page", "list_browser_pages", "call_mcp_tool", "read_resource", "list_resources", "search_marketplace", "list_plugin_accounts"]);
 const EDIT_TOOLS = new Set(["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"]);
-// manage_task can send input to a command that is still running.
-const COMMAND_TOOLS = new Set(["run_command", "send_command_input", "manage_task", "notebook_execution"]);
+// manage_task can send input to a command that is still running; command_status reads its output.
+const COMMAND_TOOLS = new Set(["run_command", "send_command_input", "command_status", "manage_task", "notebook_execution"]);
 // Arguments that describe a command in prose and must not be read as shell.
 const DESCRIPTIVE_ARGS = new Set(["toolSummary"]);
 const SUBAGENT_TOOLS = new Set(["define_subagent", "invoke_subagent", "manage_subagents", "browser_subagent", "run_workflow", "swarm"]);
-// Known tools that read nothing. Read-only runs block them, and the review loses nothing by it.
-const NON_READING_TOOLS = new Set(["ask_question", "generate_image", "schedule", "send_message"]);
+// Known tools that read no repository files. Read-only runs block them, and the review loses
+// nothing by it.
+const NON_READING_TOOLS = new Set(["ask_question", "ask_permission", "ask_custom_permission", "generate_image", "schedule", "send_message", "manage_inbox", "delete_knowledge"]);
 const GUARDED_GIT_SUBCOMMANDS = new Set(["commit", "push"]);
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
@@ -156,7 +157,8 @@ export function temporaryRoots() {
 
 // agy 1.5 declares each MCP tool under its own mcp_<server>_<tool> name.
 function isNetworkTool(toolName) {
-  return NETWORK_TOOLS.has(toolName) || toolName.startsWith("browser_") || toolName.startsWith("mcp_");
+  // agy puts "browser" first or second: browser_input, click_browser_pixel, execute_browser_javascript.
+  return NETWORK_TOOLS.has(toolName) || /(?:^|_)browser_/.test(toolName) || toolName.startsWith("mcp_");
 }
 
 function insideArtifactDir(context, target) {

@@ -262,6 +262,39 @@ test("the guard hook command denies, stays silent, and fails closed", skipOnWind
   }
 });
 
+// The built-in tools agy 1.5.30 lists in its init event, plus the names it gives current models.
+const AGY_TOOLS = [
+  "ask_custom_permission", "ask_permission", "ask_question", "browser_click_element", "browser_drag_pixel_to_pixel", "browser_get_dom",
+  "browser_get_network_request", "browser_input", "browser_list_network_requests", "browser_mouse_down", "browser_mouse_up",
+  "browser_move_mouse", "browser_press_key", "browser_refresh_page", "browser_resize_window", "browser_scroll", "browser_scroll_dom",
+  "browser_select_option", "browser_subagent", "call_mcp_tool", "capture_browser_console_logs", "capture_browser_screenshot",
+  "click_browser_pixel", "command_status", "define_subagent", "delete_knowledge", "edit_file", "execute_browser_javascript",
+  "find_by_name", "finish", "generate_image", "grep_search", "invoke_subagent", "list_browser_pages", "list_dir", "list_permissions",
+  "list_plugin_accounts", "list_resources", "manage_inbox", "manage_subagents", "manage_task", "multi_replace_file_content",
+  "notebook_edit", "notebook_execution", "open_browser_url", "read_browser_page", "read_file", "read_resource", "read_url_content",
+  "replace_file_content", "run_command", "run_workflow", "schedule", "search_marketplace", "search_web", "sed_file",
+  "send_command_input", "send_message", "swarm", "update_steps", "view_file", "wait", "wait_5_seconds", "write_file", "write_to_file"
+];
+
+test("the guard knows every tool agy lists, so blocking one does not make a review incomplete", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const unknown = AGY_TOOLS.filter((toolName) => describeIncompleteRun([{ toolName, reason: decide("read-only", root, guardDir, toolName)?.reason }]));
+  assert.deepEqual(unknown, []);
+});
+
+test("write runs with the web off block every browser, marketplace, and account tool", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const online = AGY_TOOLS.filter((name) => /browser|marketplace|accounts/.test(name));
+  assert.ok(online.includes("execute_browser_javascript"));
+  for (const name of online) {
+    assert.match(decide("write-offline", root, guardDir, name)?.reason ?? "allowed", /are turned off for write runs/, name);
+  }
+  assert.equal(decide("write", root, guardDir, "execute_browser_javascript"), null);
+  assert.equal(decide("write-offline", root, guardDir, "command_status", { CommandId: "1" }), null);
+});
+
 test("only tools the guard does not know make a read-only run incomplete", () => {
   const root = makeWorkspace();
   const guardDir = fs.realpathSync(makeTempDir());

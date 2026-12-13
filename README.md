@@ -88,7 +88,7 @@ Use it when you want:
 - a review of your current uncommitted changes
 - a review of your branch compared to a base branch like `main`
 
-Use `--base <ref>` for branch review, `--model` to pick a model, and `--effort` to set the reasoning effort. It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/gemini:adversarial-review`](#geminiadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review, and start with `<model>:<effort>`, such as `neon:high`, to [pick a model and effort](#choosing-a-model). It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/gemini:adversarial-review`](#geminiadversarial-review) when you want to challenge a specific decision or risk area.
 
 Examples:
 
@@ -96,7 +96,7 @@ Examples:
 /gemini:review
 /gemini:review --base main
 /gemini:review --background
-/gemini:review --model flash --effort high
+/gemini:review flash:high
 ```
 
 This command is read-only. When run in the background you can use [`/gemini:status`](#geministatus) to check on the progress and [`/gemini:cancel`](#geminicancel) to cancel it.
@@ -107,7 +107,7 @@ Runs a **steerable** review that questions the chosen implementation and design.
 
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
-It uses the same review target selection as `/gemini:review`, including `--base <ref>` for branch review. It also supports `--wait`, `--background`, `--model`, and `--effort`. Unlike `/gemini:review`, it takes extra focus text after the flags.
+It uses the same review target selection as `/gemini:review`, including `--base <ref>` for branch review. It also supports `--wait`, `--background`, and a [model choice](#choosing-a-model). Unlike `/gemini:review`, it takes extra focus text after the flags.
 
 Examples:
 
@@ -134,7 +134,7 @@ Rescue runs are write-capable by default. Gemini edits files in your working tre
 
 Claude Code can also hand work to the `gemini:gemini-rescue` subagent on its own, for a second opinion when it is stuck. Such delegation runs read-only: Gemini only gets write access when you asked for changes, for example through `/gemini:rescue`.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, `--model`, and `--effort`. If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue conversation for this repository.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, and a [model choice](#choosing-a-model). If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue conversation for this repository.
 
 Examples:
 
@@ -142,7 +142,7 @@ Examples:
 /gemini:rescue investigate why the tests started failing
 /gemini:rescue fix the failing test with the smallest safe patch
 /gemini:rescue --resume apply the top fix from the last run
-/gemini:rescue --model flash --effort low investigate the flaky integration test
+/gemini:rescue flash:low investigate the flaky integration test
 /gemini:rescue --background investigate the regression
 ```
 
@@ -154,7 +154,7 @@ Ask Gemini to redesign the database connection to be more resilient.
 
 **Notes:**
 
-- If you do not pass `--model`, agy uses its default model. `--model pro` picks Gemini 4 Neon, then Carbon or Argon, then the newest older Pro model that `agy models` lists for your account; `--model flash` picks Gemini 4 Hydrogen, then the newest older Flash model. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that Gemini 4 model. Any other name goes to agy unchanged. Your account may not offer every model.
+- Without a [model choice](#choosing-a-model) or a saved default, agy uses its own default model. `--model pro` picks Gemini 4 Neon, then Carbon or Argon, then the newest older Pro model that `agy models` lists for your account; `--model flash` picks Gemini 4 Hydrogen, then the newest older Flash model. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that Gemini 4 model. Any other name goes to agy unchanged. Your account may not offer every model.
 - `--effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`, but each model supports only some of them: Gemini 4 Neon goes up to `xhigh`, Gemini 3.8 Flash accepts `low`, `medium`, and `high`, and the Claude models agy offers accept no `--effort` at all. When `agy models` lists the efforts of the model you picked, the plugin uses the nearest one it offers, at or below the one you asked for, and says so in the output. A model name that already ends in an effort, such as `gemini-3.8-flash-low`, cannot be combined with `--effort`.
 - Follow-up rescue requests can continue the latest Gemini conversation in the repository.
 
@@ -199,6 +199,8 @@ Examples:
 
 Checks whether agy is installed, recent enough, and signed in, and reports the sandbox, the tool guard, the models your account can use, and the review gate.
 
+`--default-model` saves the [model and effort](#choosing-a-model) for runs that name none, in every repository.
+
 It also manages three per-repository switches:
 
 ```bash
@@ -220,14 +222,38 @@ When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini r
 The gate can use its own model and effort, which helps because agy counts quota per model:
 
 ```bash
-/gemini:setup --review-gate-model flash --review-gate-effort low
+/gemini:setup --review-gate-model flash:low
 /gemini:setup --review-gate-model default --review-gate-effort default
 ```
 
-Settings apply to the whole repository, including its git worktrees, such as the ones Claude Code creates for desktop sessions.
+Without its own model, the gate uses your saved default model. These settings apply to the whole repository, including its git worktrees, such as the ones Claude Code creates for desktop sessions.
 
 > [!WARNING]
 > The review gate runs a Gemini review at the end of every Claude turn, so it uses quota quickly. Only enable it when you plan to actively monitor the session.
+
+### Choosing a model
+
+Save the model and effort you normally use once. They apply to reviews, rescues, and the review gate in every repository:
+
+```bash
+/gemini:setup --default-model neon:high
+/gemini:setup --default-model default
+```
+
+The second line goes back to agy's own default.
+
+To use something else for one run, put it first:
+
+```bash
+/gemini:review hydrogen:low
+/gemini:review :xhigh
+/gemini:rescue flash:low investigate the flaky integration test
+```
+
+- `:xhigh` changes only the effort and keeps the default model.
+- The word must come first and contain a colon, so a task such as "flash the firmware" stays text. To name a model without an effort, use `--model neon`.
+- The model is a shortcut (`pro`, `flash`, `neon`, `hydrogen`, `carbon`, `argon`) or a name that starts with `gemini-` or `claude-`. For any other name, use `--model <name>:<effort>`. `--model` and `--effort` also work separately.
+- A run that names a model does not use the saved effort, because models differ in the efforts they accept.
 
 ## Typical Flows
 

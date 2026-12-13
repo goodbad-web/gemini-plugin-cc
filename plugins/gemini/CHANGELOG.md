@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0
+
+- `/gemini:setup --default-model neon:high` saves the model and effort for runs that name none, in every repository. Reviews, rescues, and a review gate without its own model use it. `--default-model default` goes back to agy's own default, and `/gemini:setup` shows the saved value and warns when agy does not list the model.
+- A leading `<model>:<effort>` picks both for one run, for example `/gemini:review neon:high` or `/gemini:rescue flash:low investigate the flaky test`; `:xhigh` changes only the effort. Only the first word counts, and only with a colon, so ordinary task text is not mistaken for a model. `--model` and `--review-gate-model` accept the same form, and `--model` with `--effort` still works.
+- `--review-gate-model` without an effort now drops the gate's saved effort, because the new model may not accept it.
+
 ## 1.2.0
 
 Fixes and changes taken from open pull requests of OpenAI's codex-plugin-cc, adapted to this plugin.

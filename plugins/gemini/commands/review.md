@@ -1,6 +1,6 @@
 ---
 description: Run a Gemini code review against local git state
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>]'
+argument-hint: '[<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -38,6 +38,7 @@ Argument handling:
 - Do not add extra review instructions or rewrite the user's intent.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
 - `/gemini:review` runs the standard review only. It does not support staged-only review, unstaged-only review, or extra focus text.
+- A leading `<model>:<effort>` or `:<effort>`, such as `neon:high`, picks the model and is not focus text; the script parses it.
 - If the user needs custom review instructions or more adversarial framing, they should use `/gemini:adversarial-review`.
 
 Foreground flow:

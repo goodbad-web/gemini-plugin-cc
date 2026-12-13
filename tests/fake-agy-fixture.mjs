@@ -56,6 +56,7 @@ export const FAKE_MODELS = [
  * - "partial-json-error": starts a JSON answer, then fails the turn.
  * - "delayed": waits two seconds before it answers like "ok".
  * - "early-settings": reports agy 1.5.21, which offers --settings.
+ * - "no-models": fails `agy models`, as without a connection.
  * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
  */
 export function installFakeAgy(binDir, behavior = "ok") {
@@ -119,6 +120,10 @@ if (args.includes("--help")) {
 }
 
 if (args[0] === "models") {
+  if (BEHAVIOR === "no-models") {
+    process.stderr.write("could not fetch available models\\n");
+    process.exit(1);
+  }
   const models = BEHAVIOR === "no-pro-models" ? MODELS.filter(([slug]) => !slug.includes("-pro")) : MODELS;
   process.stdout.write("Fetching available models...\\n" + models.map(([slug, name]) => slug + "\\t" + name).join("\\n") + "\\n");
   process.exit(0);

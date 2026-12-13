@@ -250,6 +250,13 @@ function appendRunDetails(lines, meta = {}) {
   }
 }
 
+function describeDefaultModel(report) {
+  if (!report.defaultModel && !report.defaultEffort) {
+    return "agy's own default";
+  }
+  return `${report.defaultModel ?? "agy's own default"}${report.defaultEffort ? `, effort ${report.defaultEffort}` : ""}`;
+}
+
 function describeReviewGate(report) {
   if (!report.reviewGateEnabled) {
     return "disabled";
@@ -285,6 +292,7 @@ export function renderSetupReport(report) {
     ...(report.web ? [`- web: ${report.web.label}`] : []),
     ...(report.guard ? [`- tool guard: ${describeGuardStatus(report.guard)}`] : []),
     ...(report.models?.length > 0 ? [`- models: ${report.models.join(", ")}`] : []),
+    `- default model: ${describeDefaultModel(report)}`,
     `- review gate: ${describeReviewGate(report)}`,
     ""
   ];

@@ -418,7 +418,8 @@ export function listAgyModels(cwd, options = {}) {
   return models;
 }
 
-function baseModelName(slug) {
+/** Drops the effort some slugs end with: gemini-4-neon-high is gemini-4-neon. */
+export function baseModelName(slug) {
   return slug.replace(/-(low|medium|high|xhigh|max)$/i, "");
 }
 

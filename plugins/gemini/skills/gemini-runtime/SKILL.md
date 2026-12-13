@@ -29,7 +29,7 @@ Execution rules:
 - You may use the `gemini-prompting` skill to rewrite the user's request into a tighter Gemini prompt before the single `task` call.
 - That prompt drafting is the only Claude-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
-- Leave model unset by default. Add `--model` only when the user explicitly asks for one.
+- Leave model unset by default; the companion then uses the user's saved default. Add `--model` only when the user explicitly asks for one.
 - `pro`, `flash`, `neon`, `hydrogen`, `carbon`, and `argon` are plugin shortcuts for a model in `agy models`: `pro` prefers Gemini 4 Neon and `flash` prefers Gemini 4 Hydrogen, falling back to older Pro and Flash models. Other names go to agy unchanged.
 - Add `--write` only when the forwarded request contains `--write` or the user explicitly asked Gemini to change files. Delegation that Claude starts on its own initiative runs read-only.
 
@@ -38,6 +38,7 @@ Command selection:
 - Always run that Bash call in the foreground and wait for it. The outer rescue command owns backgrounding the whole subagent; the subagent must wait for `task` and return its completed stdout. Never use `run_in_background` or `task --background`.
 - If the forwarded request includes `--background` or `--wait`, treat that as Claude-side execution control only. Strip it before calling `task`, and do not treat it as part of the natural-language task text.
 - If the forwarded request includes `--model`, pass it through to `task`.
+- If the first word of the forwarded request after any flags is `<model>:<effort>` or `:<effort>`, such as `neon:high` or `:low`, strip it from the task text and pass it unchanged with `--model`: `--model neon:high`, `--model :low`.
 - If the forwarded request includes `--effort`, pass it through to `task`.
 - If the forwarded request includes `--resume`, strip that token from the task text and add `--resume-last`.
 - If the forwarded request includes `--fresh`, strip that token from the task text and do not add `--resume-last`.

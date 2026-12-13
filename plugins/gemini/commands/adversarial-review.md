@@ -1,6 +1,6 @@
 ---
 description: Run a Gemini review that challenges the implementation approach and design choices
-argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>] [focus ...]'
+argument-hint: '[<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>] [focus ...]'
 disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
 ---
@@ -43,7 +43,7 @@ Argument handling:
 - `/gemini:adversarial-review` uses the same review target selection as `/gemini:review`.
 - It supports working-tree review, branch review, and `--base <ref>`.
 - It does not support `--scope staged` or `--scope unstaged`.
-- Unlike `/gemini:review`, it can still take extra focus text after the flags.
+- Unlike `/gemini:review`, it can still take extra focus text after the flags. A leading `<model>:<effort>` or `:<effort>`, such as `neon:high`, picks the model and is not focus text; the script parses it.
 
 Foreground flow:
 - Run, passing `timeout: 600000` on the `Bash` call, because reviews often take several minutes and the default Bash timeout is 2 minutes:

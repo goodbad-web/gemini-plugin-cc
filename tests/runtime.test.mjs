@@ -1180,6 +1180,114 @@ test("stop hook reviews with the review gate's own model and effort", () => {
   assert.match(invalid.stderr, /Unsupported reasoning effort "extreme"/);
 });
 
+test("the saved default model applies everywhere, and a command's own choice wins", () => {
+  const { binDir, env: baseEnv } = setupFake("gemini-4");
+  const env = { ...baseEnv, GEMINI_COMPANION_PLUGIN_DATA: makeTempDir() };
+  const repo = makeDirtyRepo();
+  const used = (args, options = {}) => {
+    const result = companion(args, { cwd: repo, env, ...options });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const invocation = lastInvocation(binDir);
+    return [flagValue(invocation.args, "--model"), flagValue(invocation.args, "--effort")];
+  };
+  const setDefault = (value) => companion(["setup", "--default-model", value, "--json"], { cwd: makeRepo(), env });
+
+  assert.deepEqual(used(["review"]), [null, null]);
+  const configured = JSON.parse(setDefault("neon:high").stdout);
+  assert.equal(configured.defaultModel, "neon");
+  assert.equal(configured.defaultEffort, "high");
+  assert.match(companion(["setup"], { cwd: repo, env }).stdout, /- default model: neon, effort high/);
+
+  assert.deepEqual(used(["review"]), ["gemini-4-neon", "high"]);
+  assert.deepEqual(used(["task", "explain the build"]), ["gemini-4-neon", "high"]);
+  assert.deepEqual(used(["task", "--resume-last", "keep going"]), ["gemini-4-neon", "high"]);
+  assert.deepEqual(used(["review", ":low"]), ["gemini-4-neon", "low"]);
+  assert.deepEqual(used(["review", "--effort", "low"]), ["gemini-4-neon", "low"]);
+  assert.deepEqual(used(["review", "--model", "hydrogen"]), ["gemini-4-hydrogen", null], "a named model ignores the default effort");
+  assert.deepEqual(used(["review", "carbon:xhigh"]), ["gemini-4-carbon", "high"]);
+
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  assert.deepEqual(stopHook(repo, env), {});
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-4-neon");
+  const gate = JSON.parse(companion(["setup", "--review-gate-model", "flash:low", "--json"], { cwd: repo, env }).stdout);
+  assert.deepEqual([gate.reviewGateModel, gate.reviewGateEffort], ["flash", "low"]);
+  assert.deepEqual(stopHook(repo, env), {});
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-4-hydrogen");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "low");
+
+  const regated = JSON.parse(companion(["setup", "--review-gate-model", "default", "--json"], { cwd: repo, env }).stdout);
+  assert.deepEqual([regated.reviewGateModel, regated.reviewGateEffort], [null, null], "the old model's effort goes with it");
+  assert.ok(regated.actionsTaken.some((action) => /uses the default effort/.test(action)));
+
+  // agy rejects an effort next to a name that already ends in one.
+  setDefault("gemini-4-neon-high");
+  assert.deepEqual(used(["review"]), ["gemini-4-neon-high", null]);
+  assert.deepEqual(used(["review", ":low"]), ["gemini-4-neon", "low"]);
+
+  setDefault(":low");
+  assert.deepEqual(used(["review"]), [null, "low"]);
+  assert.equal(JSON.parse(setDefault("default").stdout).defaultModel, null);
+  assert.deepEqual(used(["review"]), [null, null]);
+});
+
+test("a default model the account does not have is reported at setup and when it fails", () => {
+  const repo = makeDirtyRepo();
+  const { env: baseEnv } = setupFake("gemini-4");
+  const env = { ...baseEnv, GEMINI_COMPANION_PLUGIN_DATA: makeTempDir() };
+
+  const setup = JSON.parse(companion(["setup", "--default-model", "argon", "--json"], { cwd: repo, env }).stdout);
+  assert.ok(setup.warnings.some((warning) => /does not list the default model "argon"/.test(warning)), setup.warnings.join("\n"));
+  const review = companion(["review"], { cwd: repo, env });
+  assert.notEqual(review.status, 0);
+  assert.match(review.stderr, /No agy model matches "argon".*saved default; change it with `\/gemini:setup --default-model/);
+
+  const unlisted = setupFake("no-models").env;
+  const failed = companion(["review"], { cwd: repo, env: { ...unlisted, GEMINI_COMPANION_PLUGIN_DATA: env.GEMINI_COMPANION_PLUGIN_DATA } });
+  assert.notEqual(failed.status, 0);
+  assert.match(failed.stderr, /agy did not list any models, so "argon" could not be matched/);
+  assert.doesNotMatch(failed.stderr, /saved default/);
+
+  const invalid = companion(["setup", "--default-model", "neon:hgih"], { cwd: repo, env });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /Unsupported reasoning effort "hgih"/);
+});
+
+test("the model shorthand works in front of free text and through --model", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("gemini-4");
+  const run = (args, options = {}) => {
+    const result = companion(args, { cwd: repo, env, ...options });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return lastInvocation(binDir);
+  };
+
+  // Slash commands pass everything the user typed as one argument.
+  const focused = run(["adversarial-review", "--base HEAD neon:high look for race conditions"]);
+  assert.equal(flagValue(focused.args, "--model"), "gemini-4-neon");
+  assert.equal(flagValue(focused.args, "--effort"), "high");
+  assert.match(focused.prompt, /look for race conditions/);
+  assert.doesNotMatch(focused.prompt, /neon:high/);
+
+  const rescue = run(["task", "--model", "flash:low"], { input: "flash the firmware" });
+  assert.equal(flagValue(rescue.args, "--model"), "gemini-4-hydrogen");
+  assert.equal(flagValue(rescue.args, "--effort"), "low");
+  assert.match(rescue.prompt, /flash the firmware/);
+
+  const text = run(["task", "flash the firmware at neon:high"]);
+  assert.equal(flagValue(text.args, "--model"), null);
+  assert.match(text.prompt, /flash the firmware at neon:high/);
+
+  for (const [args, message] of [
+    [["review", "neon:high", "--model", "flash"], /Choose one model: the command names both neon and flash\./],
+    [["review", "neon:high", "--effort", "low"], /Choose one effort: the command names both high and low\./],
+    [["task", "neon:hgih", "explain"], /Unsupported reasoning effort "hgih" in "neon:hgih"/]
+  ]) {
+    const failed = companion(args, { cwd: repo, env });
+    assert.notEqual(failed.status, 0);
+    assert.match(failed.stderr, message);
+  }
+});
+
 test("jobs whose process died are marked failed and do not block resuming", () => {
   const repo = makeRepo();
   const { binDir, env } = setupFake();

@@ -15,6 +15,7 @@ import {
   describeSandbox,
   describeWeb,
   ensureAgyAvailable,
+  baseModelName,
   findRiskyAllowRules,
   fitEffortToModel,
   getAgyAuthStatus,
@@ -32,6 +33,7 @@ import {
 } from "./lib/agy.mjs";
 import { describeGuard, describeIncompleteRun } from "./lib/agy-guard.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
+import { parseModelSpec, takeModelShorthand } from "./lib/model-spec.mjs";
 import {
   collectReviewContext,
   describeChangedPaths,
@@ -51,8 +53,10 @@ import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
   generateJobId,
   getConfig,
+  getDefaultModel,
   listJobs,
   setConfig,
+  setDefaultModel,
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
@@ -103,13 +107,13 @@ const LOG_LINE_PATTERN = /^\[\d{4}-\d{2}-\d{2}T[^\]]*Z\] (.*)$/;
 
 const USAGE = {
   setup:
-    "node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
+    "node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--default-model <model|model:effort|:effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
   review:
-    "node scripts/gemini-companion.mjs review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>]",
+    "node scripts/gemini-companion.mjs review [<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>]",
   "adversarial-review":
-    "node scripts/gemini-companion.mjs adversarial-review [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <level>] [--wait-budget-ms <ms>] [focus text]",
+    "node scripts/gemini-companion.mjs adversarial-review [<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <level>] [--wait-budget-ms <ms>] [focus text]",
   task:
-    "node scripts/gemini-companion.mjs task [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>] [prompt]",
+    "node scripts/gemini-companion.mjs task [<model>:<effort>|:<effort>] [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>] [prompt]",
   status: "node scripts/gemini-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
   result: "node scripts/gemini-companion.mjs result [job-id] [--json]",
   cancel: "node scripts/gemini-companion.mjs cancel [job-id] [--json]",
@@ -141,15 +145,44 @@ function outputCommandResult(payload, rendered, asJson) {
   outputResult(asJson ? payload : rendered, asJson);
 }
 
-function normalizeRequestedModel(cwd, model) {
-  if (model == null || !String(model).trim()) {
-    return null;
+/**
+ * Picks the model and effort of a run. The command's own choice wins, as a leading `neon:high`, as
+ * `--model`, or as `--effort`. The saved default is one choice: a command that names a model ignores
+ * its effort too, because models differ in the efforts they accept, and a command that names only
+ * an effort keeps the default model.
+ */
+function resolveModelChoice(cwd, options, shorthand) {
+  const named = parseModelSpec(options.model);
+  const models = [shorthand?.model, named.model].filter(Boolean);
+  const efforts = [shorthand?.effort, named.effort, normalizeReasoningEffort(options.effort)].filter(Boolean);
+  if (models.length > 1) {
+    throw new Error(`Choose one model: the command names both ${models.join(" and ")}.`);
   }
-  const normalized = String(model).trim();
-  if (!isModelShortcut(normalized)) {
-    return normalized;
+  if (efforts.length > 1) {
+    throw new Error(`Choose one effort: the command names both ${efforts.join(" and ")}.`);
   }
-  return resolveModelAlias(normalized, listAgyModels(cwd));
+
+  let model = models[0] ?? null;
+  let effort = efforts[0] ?? null;
+  const usesDefault = !model;
+  if (usesDefault) {
+    const saved = getDefaultModel();
+    effort ??= saved.effort;
+    // agy rejects an effort next to a name that already ends in one.
+    model = saved.model && effort ? baseModelName(saved.model) : saved.model;
+  }
+  if (model && isModelShortcut(model)) {
+    const available = listAgyModels(cwd);
+    if (available.length === 0) {
+      throw new Error(`agy did not list any models, so "${model}" could not be matched to one. Run \`/gemini:setup\` to check the sign-in and the connection.`);
+    }
+    try {
+      model = resolveModelAlias(model, available);
+    } catch (error) {
+      throw usesDefault ? new Error(`${error.message} It is the saved default; change it with \`/gemini:setup --default-model <model|default>\`.`) : error;
+    }
+  }
+  return { model, ...fitRequestedEffort(cwd, model, effort) };
 }
 
 /**
@@ -343,13 +376,21 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     );
   }
 
-  let models = [];
+  let listedModels = [];
   if (agyStatus.available && authStatus.loggedIn) {
     try {
-      models = listAgyModels(cwd).map((model) => model.slug);
+      listedModels = listAgyModels(cwd);
     } catch {
-      models = [];
+      listedModels = [];
     }
+  }
+  const models = listedModels.map((model) => model.slug);
+
+  const defaults = getDefaultModel();
+  if (defaults.model && models.length > 0 && !isListedModel(defaults.model, listedModels)) {
+    warnings.push(
+      `agy does not list the default model "${defaults.model}" for this account, so runs that name no model will fail. Change it with \`/gemini:setup --default-model <model|default>\`.`
+    );
   }
 
   if (models.length > 0 && !models.some((slug) => /^gemini-4-/i.test(slug))) {
@@ -377,6 +418,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
     web,
     guard,
     models,
+    defaultModel: defaults.model,
+    defaultEffort: defaults.effort,
     reviewGateEnabled: Boolean(config.stopReviewGate),
     reviewGateModel: config.reviewGateModel ?? null,
     reviewGateEffort: config.reviewGateEffort ?? null,
@@ -386,9 +429,21 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   };
 }
 
+/** True when a shortcut resolves, or when agy lists the name with or without its effort. */
+function isListedModel(model, listedModels) {
+  if (!isModelShortcut(model)) {
+    return listedModels.some(({ slug }) => [slug, baseModelName(slug)].some((name) => name.toLowerCase() === model.toLowerCase()));
+  }
+  try {
+    return Boolean(resolveModelAlias(model, listedModels));
+  } catch {
+    return false;
+  }
+}
+
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
-    valueOptions: ["cwd", "review-gate-model", "review-gate-effort"],
+    valueOptions: ["cwd", "default-model", "review-gate-model", "review-gate-effort"],
     booleanOptions: ["json", "enable-review-gate", "disable-review-gate", "enable-sandbox", "disable-sandbox", "enable-web", "disable-web"]
   });
 
@@ -405,6 +460,18 @@ async function handleSetup(argv) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const actionsTaken = [];
+
+  if (options["default-model"] !== undefined) {
+    const raw = String(options["default-model"]).trim();
+    const value = parseModelSpec(raw === "default" ? "" : raw);
+    setDefaultModel(value);
+    const flags = [...(value.model ? [`--model ${value.model}`] : []), ...(value.effort ? [`--effort ${value.effort}`] : [])];
+    actionsTaken.push(
+      flags.length > 0
+        ? `Runs that name no model now use ${flags.join(" ")} in every repository.`
+        : "Runs that name no model use agy's own default model in every repository."
+    );
+  }
 
   if (options["enable-review-gate"]) {
     setConfig(workspaceRoot, "stopReviewGate", true);
@@ -423,16 +490,21 @@ async function handleSetup(argv) {
   }
 
   if (options["review-gate-model"] !== undefined) {
-    const model = String(options["review-gate-model"]).trim();
-    const value = !model || model === "default" ? null : model;
-    setConfig(workspaceRoot, "reviewGateModel", value);
-    actionsTaken.push(value ? `The review gate now uses --model ${value} in ${workspaceRoot}.` : `The review gate uses agy's default model in ${workspaceRoot}.`);
+    const raw = String(options["review-gate-model"]).trim();
+    const { model, effort } = parseModelSpec(raw === "default" ? "" : raw);
+    setConfig(workspaceRoot, "reviewGateModel", model);
+    actionsTaken.push(model ? `The review gate now uses --model ${model} in ${workspaceRoot}.` : `The review gate uses the default model in ${workspaceRoot}.`);
+    // `flash:low` sets both, and a new model drops the old one's effort, which it may not accept. A
+    // separate --review-gate-effort still wins.
+    if (effort || getConfig(workspaceRoot).reviewGateEffort) {
+      options["review-gate-effort"] ??= effort ?? "default";
+    }
   }
   if (options["review-gate-effort"] !== undefined) {
     const raw = String(options["review-gate-effort"]).trim();
     const value = !raw || raw === "default" ? null : normalizeReasoningEffort(raw);
     setConfig(workspaceRoot, "reviewGateEffort", value);
-    actionsTaken.push(value ? `The review gate now uses --effort ${value} in ${workspaceRoot}.` : `The review gate uses the model's default effort in ${workspaceRoot}.`);
+    actionsTaken.push(value ? `The review gate now uses --effort ${value} in ${workspaceRoot}.` : `The review gate uses the default effort in ${workspaceRoot}.`);
   }
 
   if (options["enable-web"]) {
@@ -1026,10 +1098,12 @@ async function runForegroundJob(cwd, job, request, execute, options = {}) {
 }
 
 async function handleReviewCommand(argv, config) {
-  const { options, positionals } = parseCommandInput(argv, {
+  const parsed = parseCommandInput(argv, {
     valueOptions: ["base", "scope", "model", "effort", "cwd", "wait-budget-ms"],
     booleanOptions: ["json", "background", "wait", "in-process"]
   });
+  const { options } = parsed;
+  const { spec, rest: positionals } = takeModelShorthand(parsed.positionals);
   if (isHelpRequest(positionals)) {
     printUsage(config.reviewName === "Review" ? "review" : "adversarial-review");
     return;
@@ -1038,15 +1112,13 @@ async function handleReviewCommand(argv, config) {
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
   const focusText = positionals.join(" ").trim();
-  const effort = normalizeReasoningEffort(options.effort);
   const target = resolveReviewTarget(cwd, {
     base: options.base,
     scope: options.scope
   });
 
   config.validateRequest?.(target, focusText);
-  const model = normalizeRequestedModel(cwd, options.model);
-  const fitted = fitRequestedEffort(cwd, model, effort);
+  const { model, effort, notes } = resolveModelChoice(cwd, options, spec);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
     prefix: "review",
@@ -1065,8 +1137,8 @@ async function handleReviewCommand(argv, config) {
       base: options.base ?? null,
       scope: options.scope ?? null,
       model,
-      effort: fitted.effort,
-      notes: fitted.notes,
+      effort,
+      notes,
       focusText,
       reviewName: config.reviewName
     },
@@ -1083,20 +1155,20 @@ async function handleReview(argv) {
 }
 
 async function handleTask(argv) {
-  const { options, positionals } = parseCommandInput(argv, {
+  const parsed = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "wait-budget-ms"],
     booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "in-process"]
   });
+  const { options } = parsed;
+  const { spec, rest: positionals } = takeModelShorthand(parsed.positionals);
   if (isHelpRequest(positionals)) {
     printUsage("task");
     return;
   }
 
-  const effort = normalizeReasoningEffort(options.effort);
   const cwd = resolveCommandCwd(options);
   const workspaceRoot = resolveCommandWorkspace(options);
-  const model = normalizeRequestedModel(cwd, options.model);
-  const fitted = fitRequestedEffort(cwd, model, effort);
+  const { model, effort, notes } = resolveModelChoice(cwd, options, spec);
   const prompt = await readTaskPrompt(cwd, options, positionals);
 
   const resumeLast = Boolean(options["resume-last"] || options.resume);
@@ -1120,8 +1192,8 @@ async function handleTask(argv) {
     const request = buildTaskRequest({
       cwd,
       model,
-      effort: fitted.effort,
-      notes: fitted.notes,
+      effort,
+      notes,
       prompt,
       write,
       sandbox,
@@ -1143,7 +1215,7 @@ async function handleTask(argv) {
   await runForegroundJob(
     cwd,
     job,
-    buildTaskRequest({ cwd, model, effort: fitted.effort, notes: fitted.notes, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
+    buildTaskRequest({ cwd, model, effort, notes, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
     executeTaskRun,
     { json: options.json, inProcess: options["in-process"], waitBudgetMs }
   );

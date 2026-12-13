@@ -196,7 +196,7 @@ test("setup command points to the Gemini app's agy and keeps sign-in in the user
   const setup = read("commands/setup.md");
   const readme = fs.readFileSync(path.join(ROOT, "README.md"), "utf8");
 
-  assert.match(setup, /argument-hint:\s*'\[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|default>\] \[--review-gate-effort <effort\|default>\] \[--enable-sandbox\|--disable-sandbox\] \[--enable-web\|--disable-web\]'/);
+  assert.match(setup, /argument-hint:\s*'\[--default-model <model\|model:effort\|:effort\|default>\] \[--enable-review-gate\|--disable-review-gate\] \[--review-gate-model <model\|default>\] \[--review-gate-effort <effort\|default>\] \[--enable-sandbox\|--disable-sandbox\] \[--enable-web\|--disable-web\]'/);
   assert.match(setup, /allowed-tools:\s*Bash\(node:\*\)$/m);
   assert.doesNotMatch(setup, /npm install/);
   assert.match(setup, /`agy install`/);

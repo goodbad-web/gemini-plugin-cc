@@ -12,6 +12,8 @@ const STATE_VERSION = 1;
 export const PLUGIN_DATA_ENV = "GEMINI_COMPANION_PLUGIN_DATA";
 const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "gemini-companion");
 const STATE_FILE_NAME = "state.json";
+// Settings that apply to every repository. Per-repository settings live in state.json.
+const SHARED_SETTINGS_FILE_NAME = "settings.json";
 const JOBS_DIR_NAME = "jobs";
 const MAX_JOBS = 50;
 // Background workers, foreground commands, and hooks all update state.json. Writes go through a
@@ -281,6 +283,33 @@ export function setConfig(cwd, key, value) {
 
 export function getConfig(cwd) {
   return loadState(resolveSettingsRoot(cwd)).config;
+}
+
+function resolveSharedSettingsFile() {
+  return path.join(process.env[PLUGIN_DATA_ENV] || FALLBACK_STATE_ROOT_DIR, SHARED_SETTINGS_FILE_NAME);
+}
+
+/**
+ * The model and effort that runs use in every repository when the command names none.
+ * @returns {{ model: string | null, effort: string | null }}
+ */
+export function getDefaultModel() {
+  let saved = null;
+  try {
+    saved = JSON.parse(fs.readFileSync(resolveSharedSettingsFile(), "utf8"))?.defaultModel;
+  } catch {
+    // Nothing saved yet.
+  }
+  return {
+    model: typeof saved?.model === "string" && saved.model ? saved.model : null,
+    effort: typeof saved?.effort === "string" && saved.effort ? saved.effort : null
+  };
+}
+
+export function setDefaultModel({ model, effort }) {
+  const file = resolveSharedSettingsFile();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  writeFileAtomic(file, `${JSON.stringify({ defaultModel: { model, effort } }, null, 2)}\n`);
 }
 
 export function writeJobFile(cwd, jobId, payload) {

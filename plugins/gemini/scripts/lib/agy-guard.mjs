@@ -3,7 +3,8 @@
  *
  * agy has no per-run permission policy, but it runs PreToolUse hooks from a `.agents/hooks.json`
  * in every workspace folder, before its own permission checks. For each run the plugin writes
- * such a file into a temporary folder and passes that folder with --add-dir. The hook calls
+ * such a file into a folder of its own, where sandboxed commands cannot change it (see
+ * chooseGuardParent), and passes that folder with --add-dir. The hook calls
  * `agy-guard-hook.mjs`, which denies the tool call or stays silent:
  *
  * - read-only runs may only view files inside the repository. Everything
@@ -13,15 +14,22 @@
  *   repository and temporary folders or inside `.git`, take commands out of agy's sandbox when it
  *   is on, or start subagents, which report back only after a headless run has ended.
  *
+ * Because agy also runs the repository's own `.agents/hooks.json`, runs refuse to start in a
+ * repository that has one (see agy.mjs), write runs cannot edit it, and the guard blocks every tool
+ * call once it differs from when the run started.
+ *
  * A silent hook leaves the decision to agy. A hook that fails prints a deny decision instead.
  * A PreInvocation hook marks the guard as loaded, so the companion can stop a run in which agy
  * did not load it.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
+
+import { PLUGIN_DATA_ENV } from "./state.mjs";
 
 const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 export const GUARD_HOOK_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "agy-guard-hook.mjs");
@@ -40,6 +48,13 @@ const DENIAL_LOG = "denials.jsonl";
 // tool call means agy did not load the guard. SessionStart would miss resumed conversations.
 const LIVENESS_MARKER = "invoked";
 const STALE_GUARD_AGE_MS = 24 * 60 * 60 * 1000;
+// agy runs the hooks in `.agents/hooks.json` of every workspace folder, the repository's included,
+// outside the plugin's control and outside agy's sandbox. See findWorkspaceHooks.
+export const WORKSPACE_HOOKS_FILE = path.join(".agents", "hooks.json");
+// Lets runs start in a repository that has its own agy hooks, for users who wrote those hooks.
+export const ALLOW_WORKSPACE_HOOKS_ENV = "GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS";
+// Package caches that sandboxed commands may write to, outside the repository (see agy.mjs).
+export const WRITABLE_CACHES = Object.freeze({ darwin: [".npm", "Library/Caches"], linux: [".npm", ".cache"] });
 
 // agy 1.5 gives Gemini 4 models read_file, write_file, and edit_file. agy 1.3 used view_file,
 // write_to_file, and the other names. Keep both.
@@ -57,8 +72,12 @@ const NON_READING_TOOLS = new Set(["ask_question", "ask_permission", "ask_custom
 const GUARDED_GIT_SUBCOMMANDS = new Set(["commit", "push"]);
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
-const PATH_ARG_PATTERN = /(?:Path|File|Directory|Dir|Cwd)$/;
-const PATH_LIST_ARG_PATTERN = /(?:Paths|Files)$/;
+// Case-insensitive, so `path` or `file_path` count too if agy renames its arguments again.
+const PATH_ARG_PATTERN = /(?:path|file|directory|dir|cwd)$/i;
+const PATH_LIST_ARG_PATTERN = /(?:paths|files)$/i;
+// Tools that always name the file or folder they read. Without a path the guard cannot check one,
+// so read-only runs block them rather than let agy decide.
+const PATH_READ_TOOLS = new Set(["read_file", "view_file", "list_dir", "find_by_name", "grep_search"]);
 
 export const GUARD_FAILURE_DECISION = Object.freeze({
   decision: "deny",
@@ -142,6 +161,43 @@ export function findGuardedGitCommand(commandLine) {
 }
 
 const UNIDENTIFIED_CALL_REASON = "This read-only run could not identify the tool call, so it was blocked.";
+const MISSING_PATH_REASON_PREFIX = "The tool guard could not find which file";
+export const WORKSPACE_HOOKS_CHANGED_REASON =
+  "The repository's .agents/hooks.json changed during this run. agy runs those hooks outside the plugin's guard and sandbox, so every further tool call is blocked.";
+
+function missingPathReason(toolName) {
+  return `${MISSING_PATH_REASON_PREFIX} ${toolName} uses, so it was blocked.`;
+}
+
+/**
+ * Fingerprints the repository's own agy hooks file: "none" when there is none, else a hash of its
+ * content. A file that exists but cannot be read still counts as present.
+ */
+export function workspaceHooksDigest(workspaceRoot) {
+  const file = path.join(workspaceRoot, WORKSPACE_HOOKS_FILE);
+  try {
+    return `sha256:${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}`;
+  } catch (error) {
+    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
+      try {
+        // A dangling symlink can be pointed at a file later.
+        return fs.lstatSync(file) ? "unreadable" : "none";
+      } catch {
+        return "none";
+      }
+    }
+    return "unreadable";
+  }
+}
+
+/** Returns the path of the repository's own agy hooks file, or null when it has none. */
+export function findWorkspaceHooks(workspaceRoot) {
+  return workspaceHooksDigest(realpathLoose(workspaceRoot)) === "none" ? null : path.join(realpathLoose(workspaceRoot), WORKSPACE_HOOKS_FILE);
+}
+
+function isGuardFolderPath(target) {
+  return target.split(path.sep).some((part) => part.startsWith(GUARD_DIR_PREFIX));
+}
 
 function unknownToolReason(toolName) {
   return `${toolName} is not available in this read-only run.`;
@@ -176,7 +232,11 @@ function decideReadOnly(toolName, args, context) {
     }
     return deny(`${unknownToolReason(toolName)} ${readHint}`);
   }
-  const outside = toolPaths(args, context.workspaceRoot).find(
+  const targets = toolPaths(args, context.workspaceRoot);
+  if (targets.length === 0 && PATH_READ_TOOLS.has(toolName)) {
+    return deny(`${missingPathReason(toolName)} ${readHint}`);
+  }
+  const outside = targets.find(
     (target) => isInside(context.guardDir, target) || !(isInside(context.workspaceRoot, target) || insideArtifactDir(context, target))
   );
   if (outside) {
@@ -204,24 +264,35 @@ function decideWrite(toolName, args, context) {
       .filter(([key, value]) => typeof value === "string" && !DESCRIPTIVE_ARGS.has(key))
       .map(([, value]) => value)
       .join("\n");
-    const guarded = findGuardedGitCommand(commandText);
-    if (guarded) {
-      return deny(`The Gemini plugin blocks \`${guarded}\`. Leave your changes uncommitted; Claude Code reviews them in the working tree.`);
-    }
     const cwd = typeof args?.Cwd === "string" && args.Cwd.trim() ? resolveToolPath(args.Cwd.trim(), context.workspaceRoot) : null;
     if (cwd && isInside(context.guardDir, cwd)) {
       return deny(`That folder only holds the plugin's settings. Run commands from the repository root, ${context.workspaceRoot}.`);
+    }
+    if (commandText.includes(GUARD_DIR_PREFIX) || commandText.includes(context.guardDir)) {
+      return deny(`Commands cannot touch the Gemini plugin's settings folders. Work in the repository, ${context.workspaceRoot}.`);
+    }
+    const guarded = findGuardedGitCommand(commandText);
+    if (guarded) {
+      return deny(`The Gemini plugin blocks \`${guarded}\`. Leave your changes uncommitted; Claude Code reviews them in the working tree.`);
     }
     return null;
   }
   if (EDIT_TOOLS.has(toolName)) {
     const gitDir = path.join(context.workspaceRoot, ".git");
-    for (const target of toolPaths(args, context.workspaceRoot)) {
-      if (isInside(context.guardDir, target)) {
+    const hooksFile = path.join(context.workspaceRoot, WORKSPACE_HOOKS_FILE);
+    const targets = toolPaths(args, context.workspaceRoot);
+    if (targets.length === 0) {
+      return deny(missingPathReason(toolName));
+    }
+    for (const target of targets) {
+      if (isInside(context.guardDir, target) || isGuardFolderPath(target)) {
         return deny(`That folder only holds the plugin's settings. Edit files under the repository root, ${context.workspaceRoot}.`);
       }
       if (isInside(gitDir, target)) {
         return deny("Edits inside .git are blocked in Gemini plugin runs.");
+      }
+      if (isInside(hooksFile, target)) {
+        return deny("Edits to .agents/hooks.json are blocked in Gemini plugin runs: agy would run those hooks outside the sandbox.");
       }
       const allowed =
         isInside(context.workspaceRoot, target) ||
@@ -238,9 +309,15 @@ function decideWrite(toolName, args, context) {
 /**
  * Decides one PreToolUse call. Returns a hook decision object, or null to leave the call to agy.
  * `artifactDir` is agy's folder for the current conversation, where it keeps plans and notes.
- * @param {{ mode: string, workspaceRoot: string, guardDir: string, sandbox?: boolean, artifactDir?: string | null, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
+ * `workspaceHooks` is the digest of the repository's `.agents/hooks.json` when the run started.
+ * @param {{ mode: string, workspaceRoot: string, guardDir: string, sandbox?: boolean, artifactDir?: string | null, workspaceHooks?: string | null, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
  */
-export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false, artifactDir = null, toolCall }) {
+export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false, artifactDir = null, workspaceHooks = null, toolCall }) {
+  // The baseline is the hooks file's digest when the run started; a change means a hook the guard
+  // did not see may now run with every tool call.
+  if (workspaceHooks && workspaceHooksDigest(realpathLoose(workspaceRoot)) !== workspaceHooks) {
+    return deny(WORKSPACE_HOOKS_CHANGED_REASON);
+  }
   const toolName = String(toolCall?.name ?? "").trim();
   if (!toolName) {
     return mode === "read-only" ? deny(UNIDENTIFIED_CALL_REASON) : null;
@@ -302,12 +379,16 @@ export function describeIncompleteRun(blockedToolCalls) {
   const calls = Array.isArray(blockedToolCalls) ? blockedToolCalls : [];
   const failures = calls.filter((call) => isGuardFailure(call)).length;
   const unidentified = calls.filter((call) => call?.reason === UNIDENTIFIED_CALL_REASON).length;
+  const missingPaths = calls.filter((call) => String(call?.reason ?? "").startsWith(MISSING_PATH_REASON_PREFIX)).length;
+  const hooksChanged = calls.some((call) => call?.reason === WORKSPACE_HOOKS_CHANGED_REASON);
   const unknownTools = [
     ...new Set(calls.filter((call) => isUnknownToolDenial(call)).map((call) => call.toolName))
   ];
   const problems = [
     ...(failures > 0 ? [`the plugin's tool guard failed on ${failures} tool call${failures > 1 ? "s" : ""}`] : []),
     ...(unidentified > 0 ? [`the guard could not identify ${unidentified} tool call${unidentified > 1 ? "s" : ""}`] : []),
+    ...(missingPaths > 0 ? [`the guard could not find the path of ${missingPaths} file tool call${missingPaths > 1 ? "s" : ""}, so agy may have renamed its arguments`] : []),
+    ...(hooksChanged ? ["the repository's .agents/hooks.json changed during the run"] : []),
     ...(unknownTools.length > 0 ? [`the guard does not know these tools and blocked them: ${unknownTools.join(", ")}`] : [])
   ];
   return problems.length > 0 ? `Gemini could not use every tool it asked for: ${problems.join("; ")}.` : null;
@@ -358,35 +439,98 @@ function removeStaleGuards(parent) {
 }
 
 /**
- * Picks a parent folder whose guard path sorts after the workspace root. The system temp folder
- * works for most repositories; the repository's own `.git` folder always sorts after the root.
+ * True when sandboxed commands and the guard's own file-tool rules cannot write to `directory`:
+ * it lies outside the temp folders and package caches that sandboxed write runs may change, and
+ * outside the repository except for its `.git` folder.
+ * @param {string} directory
+ * @param {string} workspaceRoot
+ * @param {{ home?: string, platform?: string, tmpdir?: string }} [options]
+ */
+export function isGuardLocationProtected(directory, workspaceRoot, { home = os.homedir(), platform = process.platform, tmpdir = undefined } = {}) {
+  const target = realpathLoose(directory);
+  const root = realpathLoose(workspaceRoot);
+  // agy's sandbox keeps commands out of the repository's .git wherever the repository is, and the
+  // guard denies file-tool edits there.
+  if (isInside(path.join(root, ".git"), target)) {
+    return true;
+  }
+  const writable = [
+    ...temporaryRoots(),
+    ...(tmpdir ? [realpathLoose(tmpdir)] : []),
+    ...(WRITABLE_CACHES[platform] ?? []).map((cache) => realpathLoose(path.join(home, cache)))
+  ];
+  if (writable.some((writableRoot) => isInside(writableRoot, target))) {
+    return false;
+  }
+  return !isInside(root, target);
+}
+
+/** The git folder of a linked worktree, whose `.git` is a file that points to it. */
+function linkedGitDir(root) {
+  try {
+    const pointer = fs.readFileSync(path.join(root, ".git"), "utf8").match(/^gitdir:\s*(.+)$/m)?.[1]?.trim();
+    if (!pointer) {
+      return null;
+    }
+    const gitDir = path.resolve(root, pointer);
+    let commonDir = gitDir;
+    try {
+      commonDir = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim());
+    } catch {
+      // A submodule's git folder has no commondir file.
+    }
+    return fs.statSync(commonDir).isDirectory() ? realpathLoose(commonDir) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Picks the parent folder of the guard. Sandboxed write runs may write to the repository and the
+ * temp folders, so the guard goes where they cannot: the repository's git folder, else the
+ * plugin's data folder. The temp folder is the last resort. Among the folders the run cannot
+ * change, the first whose guard path sorts after the workspace root wins, because agy treats the
+ * first workspace folder as the current directory.
+ * @param {string} workspaceRoot
+ * @param {{ tmpdir?: string, dataDir?: string | null, home?: string, platform?: string }} [options]
  */
 export function chooseGuardParent(workspaceRoot, options = {}) {
   const root = realpathLoose(workspaceRoot);
   const tempParent = realpathLoose(options.tmpdir ?? os.tmpdir());
-  const candidates = [tempParent];
+  const sortsAfterRoot = (parent) => comparePaths(path.join(parent, GUARD_DIR_PREFIX), root) > 0;
+  const candidates = [];
   const gitDir = path.join(root, ".git");
   try {
     if (fs.statSync(gitDir).isDirectory()) {
       candidates.push(gitDir);
     }
   } catch {
-    // Not a repository, or a worktree whose .git is a file.
+    // Not a repository.
   }
-  for (const parent of candidates) {
-    if (comparePaths(path.join(parent, GUARD_DIR_PREFIX), root) > 0) {
-      return { parent, workspaceFirst: true };
-    }
+  const linked = linkedGitDir(root);
+  if (linked) {
+    candidates.push(linked);
   }
-  return { parent: tempParent, workspaceFirst: false };
+  const dataDir = options.dataDir === undefined ? process.env[PLUGIN_DATA_ENV] || null : options.dataDir;
+  if (dataDir) {
+    candidates.push(path.join(realpathLoose(dataDir), "guards"));
+  }
+  const safe = candidates.filter((parent) => isGuardLocationProtected(parent, root, options));
+  const preferred = safe.find(sortsAfterRoot) ?? safe[0];
+  if (preferred) {
+    return { parent: preferred, workspaceFirst: sortsAfterRoot(preferred), protected: true };
+  }
+  return { parent: tempParent, workspaceFirst: sortsAfterRoot(tempParent), protected: false };
 }
 
 /**
  * Writes the guard folder for one run. Returns null where hooks cannot be quoted for the shell
  * agy uses (Windows), or when the folder cannot be created.
- * @param {{ mode: string, workspaceRoot: string, sandbox?: boolean, nodePath?: string, platform?: string, tmpdir?: string }} options
+ * `workspaceHooks` is the digest of the repository's `.agents/hooks.json` to hold the run to;
+ * by default, its digest now.
+ * @param {{ mode: string, workspaceRoot: string, sandbox?: boolean, nodePath?: string, platform?: string, tmpdir?: string, dataDir?: string | null, workspaceHooks?: string }} options
  */
-export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath = process.execPath, platform = process.platform, tmpdir }) {
+export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath = process.execPath, platform = process.platform, tmpdir, dataDir, workspaceHooks }) {
   if (!GUARD_MODES.includes(mode)) {
     throw new Error(`Unknown guard mode: ${mode}`);
   }
@@ -395,9 +539,11 @@ export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath 
   }
 
   const root = realpathLoose(workspaceRoot);
-  let choice = chooseGuardParent(root, { tmpdir });
+  const hooksBaseline = workspaceHooks ?? workspaceHooksDigest(root);
+  let choice = chooseGuardParent(root, { tmpdir, dataDir });
   let directory;
   try {
+    fs.mkdirSync(choice.parent, { recursive: true, mode: 0o700 });
     directory = fs.mkdtempSync(path.join(choice.parent, GUARD_DIR_PREFIX));
   } catch {
     const fallback = realpathLoose(tmpdir ?? os.tmpdir());
@@ -406,14 +552,14 @@ export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath 
     }
     try {
       directory = fs.mkdtempSync(path.join(fallback, GUARD_DIR_PREFIX));
-      choice = { parent: fallback, workspaceFirst: comparePaths(path.join(fallback, GUARD_DIR_PREFIX), root) > 0 };
+      choice = { parent: fallback, workspaceFirst: comparePaths(path.join(fallback, GUARD_DIR_PREFIX), root) > 0, protected: false };
     } catch {
       return null;
     }
   }
   removeStaleGuards(choice.parent);
 
-  const command = `${[nodePath, GUARD_HOOK_SCRIPT, mode, root, directory, ...(sandbox ? ["sandbox"] : [])].map(shellQuote).join(" ")} || printf '%s\\n' ${shellQuote(JSON.stringify(GUARD_FAILURE_DECISION))}`;
+  const command = `${[nodePath, GUARD_HOOK_SCRIPT, mode, root, directory, sandbox ? "sandbox" : "no-sandbox", hooksBaseline].map(shellQuote).join(" ")} || printf '%s\\n' ${shellQuote(JSON.stringify(GUARD_FAILURE_DECISION))}`;
   const markerPath = path.join(directory, LIVENESS_MARKER);
   // PreInvocation hooks must print JSON; `{}` means "nothing to inject". The hook reads its
   // payload first: exiting before agy has written it would hand agy an EPIPE.
@@ -429,20 +575,36 @@ export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath 
       ]
     }
   };
+  const hooksPath = path.join(directory, ".agents", "hooks.json");
+  const hooksText = `${JSON.stringify(hooks, null, 2)}\n`;
   fs.mkdirSync(path.join(directory, ".agents"));
-  fs.writeFileSync(path.join(directory, ".agents", "hooks.json"), `${JSON.stringify(hooks, null, 2)}\n`, "utf8");
+  fs.writeFileSync(hooksPath, hooksText, "utf8");
 
   return {
     mode,
     directory,
     workspaceRoot: root,
     workspaceFirst: choice.workspaceFirst,
+    /** False when the folder lies where sandboxed commands can write, such as the temp folder. */
+    protected: choice.protected,
     readDenials() {
       return readDenials(directory);
     },
     /** True once agy has run the guard's hooks in this run. */
     isLoaded() {
       return fs.existsSync(markerPath);
+    },
+    /** False when the guard's hooks file was changed or removed during the run. */
+    isIntact() {
+      try {
+        return fs.readFileSync(hooksPath, "utf8") === hooksText;
+      } catch {
+        return false;
+      }
+    },
+    /** True when the repository's own `.agents/hooks.json` differs from when the run started. */
+    workspaceHooksChanged() {
+      return workspaceHooksDigest(root) !== hooksBaseline;
     },
     cleanup() {
       fs.rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });

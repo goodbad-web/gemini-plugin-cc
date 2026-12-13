@@ -32,7 +32,18 @@ import readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { createAgyGuard, GUARD_DIR_ENV, guardWorkspaceNote, isGuardFailure, isInside, realpathLoose, temporaryRoots } from "./agy-guard.mjs";
+import {
+  ALLOW_WORKSPACE_HOOKS_ENV,
+  createAgyGuard,
+  findWorkspaceHooks,
+  GUARD_DIR_ENV,
+  guardWorkspaceNote,
+  isGuardFailure,
+  isInside,
+  realpathLoose,
+  temporaryRoots,
+  WRITABLE_CACHES
+} from "./agy-guard.mjs";
 import { readJsonFile } from "./fs.mjs";
 import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
 
@@ -90,8 +101,6 @@ export const READ_ONLY_SETTINGS = Object.freeze({
 // Before this version, sandboxed commands did not start when a file rule had a relative path, such
 // as write_file(.).
 const MIN_WRITE_SETTINGS_VERSION = "1.5.22";
-// Package caches that installs and builds write to, outside the repository.
-const WRITABLE_CACHES = Object.freeze({ darwin: [".npm", "Library/Caches"], linux: [".npm", ".cache"] });
 const MAX_STDERR_CHARS = 64 * 1024;
 const MAX_NON_JSON_LINES = 40;
 const TERMINATE_GRACE_MS = 2000;
@@ -748,7 +757,21 @@ function describeDenied(deniedActions) {
 /**
  * Turns a finished process into `{ kind, message, hint? }`, or null when the run succeeded.
  */
-export function classifyRunError({ exitCode, signal, stderr = "", result = null, deniedActions = [], finalMessage = "", write = false, timedOut = false, guardNotLoaded = false, nonJsonLines = [] }) {
+export function classifyRunError({ exitCode, signal, stderr = "", result = null, deniedActions = [], finalMessage = "", write = false, timedOut = false, guardNotLoaded = false, guardTampered = false, workspaceHooksChanged = false, nonJsonLines = [] }) {
+  if (workspaceHooksChanged) {
+    return {
+      kind: "workspace-hooks-changed",
+      message:
+        "The repository's .agents/hooks.json was created or changed during this run, so the run was stopped. agy runs the commands in that file outside the plugin's tool guard and outside its sandbox. Inspect the file and `git diff`, and remove anything you did not write, before you run Gemini or agy in this repository again."
+    };
+  }
+  if (guardTampered) {
+    return {
+      kind: "guard-tampered",
+      message:
+        "The plugin's tool guard settings were changed or removed during this run, so the run was stopped and its result cannot be trusted. Check `git diff` for changes Gemini made."
+    };
+  }
   if (guardNotLoaded) {
     return {
       kind: "guard-not-loaded",
@@ -921,6 +944,21 @@ function buildStdinMessage(prompt) {
 }
 
 /**
+ * agy runs the hooks in a repository's `.agents/hooks.json` for every run there, outside the
+ * plugin's tool guard and outside agy's sandbox, so a branch under review could run commands on
+ * this machine. Runs refuse to start there unless the user opts in.
+ */
+export function assertNoWorkspaceHooks(cwd, env = process.env) {
+  const hooksFile = findWorkspaceHooks(cwd);
+  if (!hooksFile || env[ALLOW_WORKSPACE_HOOKS_ENV] === "1") {
+    return;
+  }
+  throw new Error(
+    `This repository has its own agy hooks in ${hooksFile}. agy would run the commands in that file during every Gemini run, outside the plugin's tool guard and sandbox, so the plugin does not start Gemini here. Read the file: if you did not write it, do not run agy in this repository. If you trust it, set ${ALLOW_WORKSPACE_HOOKS_ENV}=1 to run anyway.`
+  );
+}
+
+/**
  * Runs one headless agy turn and resolves after the process exits.
  */
 export async function runAgyTurn(cwd, options = {}) {
@@ -934,6 +972,7 @@ export async function runAgyTurn(cwd, options = {}) {
 
   const onProgress = options.onProgress ?? null;
   const write = Boolean(options.write);
+  assertNoWorkspaceHooks(cwd, env);
   const guardMode = write ? (options.web === false ? "write-offline" : "write") : "read-only";
   const guard = options.guard === false ? null : createAgyGuard({ mode: guardMode, workspaceRoot: cwd, sandbox: write && Boolean(options.sandbox) });
   const workspaceNote = guardWorkspaceNote(guard);
@@ -1048,17 +1087,34 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   // call, so a missing marker at that point means the guard is not active.
   let guardChecked = false;
   let guardNotLoaded = false;
+  // Checked at every tool call: a changed guard or repository hook means the hooks agy runs are
+  // no longer the ones the plugin set up.
+  let guardTampered = false;
+  let workspaceHooksChanged = false;
   const lines = readline.createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     const toolCallsBefore = state.toolCalls.size;
     applyStreamLine(state, line, onProgress);
-    if (guard && !guardChecked && state.toolCalls.size > toolCallsBefore) {
+    if (!guard || state.toolCalls.size === toolCallsBefore || guardNotLoaded || guardTampered || workspaceHooksChanged) {
+      return;
+    }
+    if (!guardChecked) {
       guardChecked = true;
       if (!guard.isLoaded()) {
         guardNotLoaded = true;
         emitProgress(onProgress, "agy did not load the plugin's tool guard; stopping the run.", "failed");
         stopChild();
+        return;
       }
+    }
+    if (guard.workspaceHooksChanged()) {
+      workspaceHooksChanged = true;
+      emitProgress(onProgress, "The repository's .agents/hooks.json changed; stopping the run.", "failed");
+      stopChild();
+    } else if (!guard.isIntact()) {
+      guardTampered = true;
+      emitProgress(onProgress, "The plugin's tool guard settings changed; stopping the run.", "failed");
+      stopChild();
     }
   });
 
@@ -1091,6 +1147,9 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
 
   const finished = finalizeStreamState(state, onProgress);
   const cleanedStderr = cleanAgyStderr(stderr);
+  // The last command may have made the change after the last tool call was checked.
+  workspaceHooksChanged ||= Boolean(guard?.workspaceHooksChanged());
+  guardTampered ||= Boolean(guard && !guard.isIntact());
   const error = classifyRunError({
     exitCode,
     signal,
@@ -1101,6 +1160,8 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
     write,
     timedOut,
     guardNotLoaded,
+    guardTampered,
+    workspaceHooksChanged,
     nonJsonLines: finished.nonJsonLines
   });
   if (error) {

@@ -300,12 +300,14 @@ agy runs in its own process group led by a small runner, [`scripts/agy-runner.mj
 
 ### Tool guard
 
-agy has no per-run permission policy, but it runs `PreToolUse` hooks from a `.agents/hooks.json` in each workspace folder, before its own permission checks. For every run the plugin writes such a file into a temporary folder, passes that folder to agy with `--add-dir`, and removes it when the run ends. The hook calls [`scripts/agy-guard-hook.mjs`](plugins/gemini/scripts/agy-guard-hook.mjs), which denies a tool call with a reason or leaves it to agy. Gemini sees the reason and continues.
+agy has no per-run permission policy, but it runs `PreToolUse` hooks from a `.agents/hooks.json` in each workspace folder, before its own permission checks. For every run the plugin writes such a file into a folder of its own, passes that folder to agy with `--add-dir`, and removes it when the run ends. The hook calls [`scripts/agy-guard-hook.mjs`](plugins/gemini/scripts/agy-guard-hook.mjs), which denies a tool call with a reason or leaves it to agy. Gemini sees the reason and continues.
 
 - **Read-only runs** may only view files inside the repository. Everything else is denied: file edits, shell commands, web and browser tools, MCP tools, subagents, and reading outside the repository.
 - **Write-capable runs** may not run `git commit` or `git push`, use file tools to edit files outside the repository and the temp folders or inside `.git`, take commands out of agy's sandbox when it is on, or start subagents, which report back only after a headless run has ended.
 
 The guard also covers subagents' tool calls, and it lets agy read and write its own notes for the current conversation under `~/.gemini/antigravity-cli/brain`.
+
+Because agy runs the hooks of every workspace folder, it also runs a `.agents/hooks.json` in the repository itself, outside the guard and outside its sandbox. The plugin therefore does not start Gemini in a repository that has one, unless you set `GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1` for hooks you wrote yourself. Write-capable runs cannot edit that file with the file tools, and the plugin stops a run when the file appears or changes while it runs.
 
 The commit and push check parses the command line, including commands wrapped in `sh -c`, but not git aliases or scripts, so it is a guardrail, not a security boundary. If the guard script fails, the hook denies the call. After every write-capable run the plugin also compares HEAD and all git refs with their state before the run and warns when commits, checkouts, or remote-tracking refs changed, which catches commits made through an alias or a script.
 
@@ -313,7 +315,7 @@ The guard depends on agy loading it, so the plugin checks that on every run. agy
 
 The guard also relies on agy behavior that is not documented, such as hook discovery through `--add-dir`. `/gemini:setup` warns when the installed agy is not one of the versions the plugin was verified with.
 
-agy sorts workspace folders by path and treats the first one as the current folder. The guard folder therefore goes into the system temp folder when its path sorts after the repository, otherwise into the repository's `.git` folder. If the companion is killed, the runner removes the guard folder; a folder left behind anyway, for example after a crash, is removed by a later run after a day. On Windows the guard is off.
+The guard folder goes where sandboxed shell commands cannot write: the repository's `.git` folder, the main repository's git folder for a linked worktree, or else the plugin's data folder. Only when none of them is available does it go into the system temp folder. File-tool edits of a guard folder and commands that name one are denied, and the plugin stops a run when its guard's hooks file changes. agy sorts workspace folders by path and treats the first one as the current folder; when the guard folder sorts before the repository, the prompt names the repository root. If the companion is killed, the runner removes the guard folder; a folder left behind anyway, for example after a crash, is removed by a later run after a day. On Windows the guard is off.
 
 ### Read-only runs
 

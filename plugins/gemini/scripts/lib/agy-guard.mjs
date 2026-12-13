@@ -10,8 +10,8 @@
  *   else, including web and MCP tools, is denied with a reason, so Gemini keeps working
  *   instead of ending the run on agy's headless auto-deny.
  * - write runs may not run `git commit` or `git push`, use file tools to edit files outside the
- *   repository and temporary folders or inside `.git`, or start subagents, which report back only after a
- *   headless run has ended.
+ *   repository and temporary folders or inside `.git`, take commands out of agy's sandbox when it
+ *   is on, or start subagents, which report back only after a headless run has ended.
  *
  * A silent hook leaves the decision to agy. A hook that fails prints a deny decision instead.
  * A PreInvocation hook marks the guard as loaded, so the companion can stop a run in which agy
@@ -142,7 +142,7 @@ function deny(reason) {
   return { decision: "deny", reason };
 }
 
-function temporaryRoots() {
+export function temporaryRoots() {
   return [...new Set([os.tmpdir(), "/tmp"].map((directory) => realpathLoose(directory)))];
 }
 
@@ -185,6 +185,11 @@ function decideWrite(toolName, args, context) {
     return deny("Subagents are disabled in Gemini plugin runs: they report back after this headless run has ended. Do the work directly.");
   }
   if (COMMAND_TOOLS.has(toolName)) {
+    // agy runs the command outside the sandbox, or ends the run without an answer, when the model
+    // sets this argument. Denying it here lets Gemini continue inside the sandbox.
+    if (context.sandbox && String(args?.BypassSandbox).toLowerCase() === "true") {
+      return deny("Commands cannot leave the sandbox in this run. Run the command without BypassSandbox, or report that it needs access the sandbox blocks.");
+    }
     const commandText = Object.entries(args ?? {})
       .filter(([key, value]) => typeof value === "string" && !DESCRIPTIVE_ARGS.has(key))
       .map(([, value]) => value)
@@ -223,9 +228,9 @@ function decideWrite(toolName, args, context) {
 /**
  * Decides one PreToolUse call. Returns a hook decision object, or null to leave the call to agy.
  * `artifactDir` is agy's folder for the current conversation, where it keeps plans and notes.
- * @param {{ mode: string, workspaceRoot: string, guardDir: string, artifactDir?: string | null, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
+ * @param {{ mode: string, workspaceRoot: string, guardDir: string, sandbox?: boolean, artifactDir?: string | null, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
  */
-export function decideToolCall({ mode, workspaceRoot, guardDir, artifactDir = null, toolCall }) {
+export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false, artifactDir = null, toolCall }) {
   const toolName = String(toolCall?.name ?? "").trim();
   if (!toolName) {
     return mode === "read-only" ? deny("This read-only run could not identify the tool call, so it was blocked.") : null;
@@ -233,6 +238,7 @@ export function decideToolCall({ mode, workspaceRoot, guardDir, artifactDir = nu
   const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
   const context = {
     offline: mode === "write-offline",
+    sandbox,
     workspaceRoot: realpathLoose(workspaceRoot),
     guardDir: realpathLoose(guardDir),
     artifactDir: typeof artifactDir === "string" && path.isAbsolute(artifactDir) ? realpathLoose(artifactDir) : null,
@@ -338,9 +344,9 @@ export function chooseGuardParent(workspaceRoot, options = {}) {
 /**
  * Writes the guard folder for one run. Returns null where hooks cannot be quoted for the shell
  * agy uses (Windows), or when the folder cannot be created.
- * @param {{ mode: string, workspaceRoot: string, nodePath?: string, platform?: string, tmpdir?: string }} options
+ * @param {{ mode: string, workspaceRoot: string, sandbox?: boolean, nodePath?: string, platform?: string, tmpdir?: string }} options
  */
-export function createAgyGuard({ mode, workspaceRoot, nodePath = process.execPath, platform = process.platform, tmpdir }) {
+export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath = process.execPath, platform = process.platform, tmpdir }) {
   if (!GUARD_MODES.includes(mode)) {
     throw new Error(`Unknown guard mode: ${mode}`);
   }
@@ -367,7 +373,7 @@ export function createAgyGuard({ mode, workspaceRoot, nodePath = process.execPat
   }
   removeStaleGuards(choice.parent);
 
-  const command = `${[nodePath, GUARD_HOOK_SCRIPT, mode, root, directory].map(shellQuote).join(" ")} || printf '%s\\n' ${shellQuote(JSON.stringify(GUARD_FAILURE_DECISION))}`;
+  const command = `${[nodePath, GUARD_HOOK_SCRIPT, mode, root, directory, ...(sandbox ? ["sandbox"] : [])].map(shellQuote).join(" ")} || printf '%s\\n' ${shellQuote(JSON.stringify(GUARD_FAILURE_DECISION))}`;
   const markerPath = path.join(directory, LIVENESS_MARKER);
   // PreInvocation hooks must print JSON; `{}` means "nothing to inject". The hook reads its
   // payload first: exiting before agy has written it would hand agy an EPIPE.
@@ -415,7 +421,7 @@ export function describeGuard(platform = process.platform) {
         enabled: true,
         label: "on",
         detail:
-          "Read-only runs may only read files inside the repository. Write runs cannot run git commit or git push, edit files outside the repository and temp folders with file tools, or start subagents."
+          "Read-only runs may only read files inside the repository. Write runs cannot run git commit or git push, edit files outside the repository and temp folders with file tools, take commands out of agy's sandbox, or start subagents."
       };
 }
 

@@ -27,8 +27,9 @@ Gemini 4 and agy 1.5:
 - `/gemini:setup` warns when agy lists no Gemini 4 model for the account.
 - The tool guard knows the tool names Gemini 4 models use: `read_file`, `write_file`, `edit_file`, `run_workflow`, `swarm`, and `mcp_<server>_<tool>`. Before, read-only runs could not open any file, write runs could edit files outside the repository and in `.git` with the file tools and start swarms and workflows, and `--disable-web` did not cover MCP tools.
 - The commit and push check also covers input sent to a running command with `manage_task`, and no longer blocks a harmless command whose description mentions a commit or push.
-- agy 1.5.30's sandbox is looser than 1.3.5's: shell commands in write runs can write to the repository and to places outside it, such as your home folder. `.git` and private folders such as `~/.ssh` stay protected. The README, [SECURITY.md](../../SECURITY.md), and the "Operation not permitted" warning describe the new limits, and the live sandbox test now checks that commands cannot write to `.git`.
-- Verified with agy 1.5.30 on macOS: the live contract suite passes with Gemini 4 Neon and Gemini 4 Hydrogen.
+- Sandboxed write runs on agy 1.5.22 and later no longer pass `--dangerously-skip-permissions`. On agy 1.5.30 that flag let shell commands write to the home folder, and let Gemini run commands outside the sandbox by asking for it. Session settings now approve commands only inside the sandbox, where they can write to the repository (except `.git`), temp folders, `~/.npm`, and `~/Library/Caches` (`~/.cache` on Linux). The tool guard denies requests to leave the sandbox, so the run continues. Builds and `npm install` in the repository work, which agy 1.3.5's sandbox did not allow; tools that write to other folders, such as `~/.cargo`, need `/gemini:setup --disable-sandbox`.
+- `/gemini:setup --disable-web` also cuts network access for sandboxed shell commands on agy 1.5.22 and later.
+- Verified with agy 1.5.30 on macOS: the live contract suite passes with Gemini 4 Neon, Hydrogen, and Carbon.
 
 ## 1.1.1
 

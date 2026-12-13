@@ -48,8 +48,8 @@ Command selection:
 
 Safety rules:
 - Write-capable work needs the user's request: `--write` in the forwarded request, which `/gemini:rescue` adds by default, or an explicit request to change files.
-- Write-capable runs pass `--dangerously-skip-permissions` to agy, so Gemini can edit files and run commands without prompts. They also pass `--sandbox` unless the repository disabled it with `/gemini:setup --disable-sandbox`. The plugin's tool guard blocks `git commit`, `git push`, file-tool edits outside the repository and temp folders, and subagents. Shell commands can still write outside the repository.
-- Read-only runs omit that flag, and the tool guard limits Gemini to viewing files inside the repository: no edits, shell commands, web, MCP tools, or subagents. agy offers no folder listing or search without shell commands, so the companion adds the repository's file list to read-only prompts.
+- In write-capable runs Gemini can edit files and run commands without prompts. Commands run in agy's sandbox, which lets them write only to the repository (except `.git`), temp folders, and package caches, unless the repository disabled it with `/gemini:setup --disable-sandbox`. The plugin's tool guard blocks `git commit`, `git push`, file-tool edits outside the repository and temp folders, leaving the sandbox, and subagents.
+- In read-only runs agy refuses edits and commands, and the tool guard limits Gemini to viewing files inside the repository: no edits, shell commands, web, MCP tools, or subagents. agy offers no folder listing or search without shell commands, so the companion adds the repository's file list to read-only prompts.
 - Preserve the user's task text as-is apart from stripping routing flags.
 - Do not inspect the repository, read files, grep, monitor progress, poll status, fetch results, cancel jobs, summarize output, or do any follow-up work of your own.
 - Return the stdout of the `task` command exactly as-is.

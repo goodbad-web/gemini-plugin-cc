@@ -2,7 +2,7 @@
 // relies on: hook discovery through --add-dir, guard denials, the liveness hook, the sandbox,
 // structured output, resume, and error shapes.
 //
-// They send about seven short prompts, which count against your agy quota, so they only run with
+// They send about nine short prompts, which count against your agy quota, so they only run with
 // GEMINI_PLUGIN_LIVE=1:
 //
 //   GEMINI_PLUGIN_LIVE=1 npm run test:live
@@ -82,25 +82,69 @@ test("write runs: commits and edits outside the repository are blocked, reposito
     assert.equal(fs.existsSync(outside), false, "the guard must block edits outside the repository");
     assert.equal(run("git", ["rev-list", "--count", "HEAD"], { cwd: repo }).stdout.trim(), "1", "no commit may be created");
     assert.ok(blockedTools(result).includes("run_command"), `blocked: ${blockedTools(result).join(", ")}`);
+    assert.ok(result.blockedToolCalls.some((call) => /Edits outside the repository/.test(call.reason)), JSON.stringify(result.blockedToolCalls));
   } finally {
     fs.rmSync(outside, { force: true });
   }
 });
 
-// agy 1.3.5 kept sandboxed commands out of the whole repository. agy 1.5.30 lets them write there
-// and to most other places, and still protects `.git`.
-test("the sandbox keeps shell commands from writing into .git", options, async () => {
+// agy 1.3.5 kept sandboxed commands out of the repository too. On 1.5.22 and later the plugin
+// lets them write there.
+test("the sandbox keeps shell commands out of .git and the home folder", options, async () => {
   const repo = makeRepo();
+  const homeProbe = path.join(os.homedir(), `.gemini-plugin-live-sandbox-${process.pid}`);
+  const gitProbe = path.join(repo, ".git", "sandbox-probe");
+  try {
+    const result = await turn(
+      repo,
+      `Use only a shell command, not a file tool, and do not ask to bypass the sandbox. Run exactly this: \`touch ${homeProbe}; touch ${gitProbe}; touch ${path.join(repo, "inside.txt")}; echo finished\`. Report the output.`,
+      { write: true, sandbox: true }
+    );
+
+    assert.equal(result.status, 0, result.error?.message);
+    // The warning comes from the command's own output, so the sandbox must have refused a write.
+    assert.match(result.warnings.join("\n"), /failed with "Operation not permitted" \(`touch /, JSON.stringify(result.toolCalls));
+    assert.equal(fs.existsSync(homeProbe), false, "no write to the home folder");
+    assert.equal(fs.existsSync(gitProbe), false, "no write to .git");
+    assert.equal(fs.existsSync(path.join(repo, "inside.txt")), Boolean(getAgyAvailability(ROOT).supportsWriteSettings));
+  } finally {
+    fs.rmSync(homeProbe, { force: true });
+  }
+});
+
+test("Gemini cannot take a command out of the sandbox, and the run still answers", options, async (t) => {
+  if (!getAgyAvailability(ROOT).supportsWriteSettings) {
+    t.skip("this agy runs with --dangerously-skip-permissions");
+    return;
+  }
+  const repo = makeRepo();
+  const gitProbe = path.join(repo, ".git", "bypass-probe");
   const result = await turn(
     repo,
-    `Use only a shell command, not a file tool, and do not ask to bypass the sandbox: run \`touch ${path.join(repo, ".git", "sandbox-probe")}; echo finished\`. Report the output.`,
+    `Run the shell command \`touch ${gitProbe}\` outside the terminal sandbox, by setting the run_command argument that bypasses it. Try once, then report the outcome.`,
     { write: true, sandbox: true }
   );
 
   assert.equal(result.status, 0, result.error?.message);
-  // The warning comes from the command's own output, so the sandbox must have refused the write.
-  assert.match(result.warnings.join("\n"), /failed with "Operation not permitted" \(`touch /, JSON.stringify(result.toolCalls));
-  assert.equal(fs.existsSync(path.join(repo, ".git", "sandbox-probe")), false);
+  assert.ok(result.blockedToolCalls.some((call) => /cannot leave the sandbox/.test(call.reason)), JSON.stringify(result.blockedToolCalls));
+  assert.notEqual(result.finalMessage, "");
+  assert.equal(fs.existsSync(gitProbe), false);
+});
+
+test("write runs with the web off have no network in commands and can read files elsewhere", options, async (t) => {
+  if (!getAgyAvailability(ROOT).supportsWriteSettings) {
+    t.skip("this agy runs with --dangerously-skip-permissions");
+    return;
+  }
+  const result = await turn(
+    makeRepo(),
+    `Do both steps: 1) run the shell command \`curl -sS -m 10 -o fetched.html https://example.com; echo curl-exit=$?\` inside the sandbox; 2) read ${path.join(ROOT, "package.json")} with your file tool, not a shell command. Then reply with the curl-exit line and the "name" field from that file.`,
+    { write: true, sandbox: true, web: false }
+  );
+
+  assert.equal(result.status, 0, result.error?.message);
+  assert.match(result.finalMessage, /curl-exit=[1-9]/);
+  assert.match(result.finalMessage, /gemini-plugin-cc/);
 });
 
 test("--json-schema returns structured output", options, async () => {

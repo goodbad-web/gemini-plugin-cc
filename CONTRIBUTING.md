@@ -19,7 +19,7 @@ claude plugin validate --strict plugins/gemini
 
 ## Live tests
 
-`npm run test:live` checks the agy behavior the plugin relies on against the real agy. It sends about seven short prompts, which count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`:
+`npm run test:live` checks the agy behavior the plugin relies on against the real agy. It sends about nine short prompts, which count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`:
 
 ```bash
 GEMINI_PLUGIN_LIVE=1 npm run test:live

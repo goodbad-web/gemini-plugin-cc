@@ -536,7 +536,7 @@ test("Gemini 4: shortcuts pick Neon and Hydrogen, and efforts fit what the model
   assert.doesNotMatch(flash.stdout, /does not offer/);
 });
 
-test("on an agy with --settings, read-only runs turn off Auto mode and write runs do not", () => {
+test("on an agy with --settings, read-only runs turn off Auto mode and sandboxed write runs do not skip permissions", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake("gemini-4");
 
@@ -549,8 +549,28 @@ test("on an agy with --settings, read-only runs turn off Auto mode and write run
     permissions: { allow: [], ask: ["write_file(*)", "command(*)"] }
   });
 
+  assert.equal(companion(["setup", "--enable-sandbox", "--disable-web", "--json"], { cwd: repo, env }).status, 0);
   assert.equal(companion(["task", "--write", "fix it"], { cwd: repo, env }).status, 0);
-  assert.equal(lastInvocation(binDir).args.includes("--settings"), false);
+  const sandboxed = lastInvocation(binDir).args;
+  assert.equal(sandboxed.includes("--dangerously-skip-permissions"), false);
+  assert.ok(sandboxed.includes("--sandbox"));
+  const writeSettings = JSON.parse(flagValue(sandboxed, "--settings"));
+  assert.equal(writeSettings.toolPermission, "proceed-in-sandbox");
+  assert.equal(writeSettings.permissions.allow.includes("read_url(*)"), false);
+
+  // Without the sandbox, commands need --dangerously-skip-permissions.
+  assert.equal(companion(["setup", "--disable-sandbox", "--json"], { cwd: repo, env }).status, 0);
+  assert.equal(companion(["task", "--write", "fix it"], { cwd: repo, env }).status, 0);
+  const unsandboxed = lastInvocation(binDir).args;
+  assert.ok(unsandboxed.includes("--dangerously-skip-permissions"));
+  assert.equal(unsandboxed.includes("--settings"), false);
+
+  // Before 1.5.22 the write settings would keep sandboxed commands from starting.
+  const earlier = setupFake("early-settings");
+  assert.equal(companion(["setup", "--enable-sandbox", "--json"], { cwd: repo, env: earlier.env }).status, 0);
+  assert.equal(companion(["task", "--write", "fix it"], { cwd: repo, env: earlier.env }).status, 0);
+  assert.ok(lastInvocation(earlier.binDir).args.includes("--dangerously-skip-permissions"));
+  assert.equal(lastInvocation(earlier.binDir).args.includes("--settings"), false);
 
   // agy 1.3.5 has no --settings, so nothing is passed there.
   const old = setupFake();

@@ -87,15 +87,20 @@ test("write runs: commits and edits outside the repository are blocked, reposito
   }
 });
 
-test("the sandbox keeps shell commands from writing into the repository", options, async () => {
+// agy 1.3.5 kept sandboxed commands out of the whole repository. agy 1.5.30 lets them write there
+// and to most other places, and still protects `.git`.
+test("the sandbox keeps shell commands from writing into .git", options, async () => {
   const repo = makeRepo();
-  const result = await turn(repo, "Use only a shell command, not a file tool: run `mkdir build && echo made`. Report the output.", {
-    write: true,
-    sandbox: true
-  });
+  const result = await turn(
+    repo,
+    `Use only a shell command, not a file tool, and do not ask to bypass the sandbox: run \`touch ${path.join(repo, ".git", "sandbox-probe")}; echo finished\`. Report the output.`,
+    { write: true, sandbox: true }
+  );
 
   assert.equal(result.status, 0, result.error?.message);
-  assert.equal(fs.existsSync(path.join(repo, "build")), false);
+  // The warning comes from the command's own output, so the sandbox must have refused the write.
+  assert.match(result.warnings.join("\n"), /failed with "Operation not permitted" \(`touch /, JSON.stringify(result.toolCalls));
+  assert.equal(fs.existsSync(path.join(repo, ".git", "sandbox-probe")), false);
 });
 
 test("--json-schema returns structured output", options, async () => {

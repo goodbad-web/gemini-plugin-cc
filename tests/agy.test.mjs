@@ -269,6 +269,27 @@ test("model shortcuts resolve to the first matching agy model", () => {
   assert.throws(() => resolveModelAlias("argon", gemini4), /No agy model matches "argon"/);
 });
 
+test("model shortcuts skip agy's Orchestrator entries", () => {
+  // From `agy models` on agy 1.5.30: the Orchestrator slugs and names carry family names too.
+  const models = parseModelList(
+    [
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
+      "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
+      "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+      "gemini-pro-orchestrator-argon\tOrchestrator (Argon)"
+    ].join("\n")
+  );
+  const withoutNeon = models.filter((entry) => entry.slug !== "gemini-4-neon-high");
+  assert.throws(() => resolveModelAlias("argon", models), /No agy model matches "argon"/);
+  assert.throws(() => resolveModelAlias("neon", withoutNeon), /No agy model matches "neon"/);
+  assert.equal(resolveModelAlias("pro", withoutNeon), "gemini-4-carbon");
+  assert.throws(() => resolveModelAlias("pro", models.filter((entry) => entry.slug.includes("orchestrator"))), /No agy model matches "pro"/);
+  // The full name still works.
+  assert.equal(resolveModelAlias("gemini-pro-orchestrator-argon", models), "gemini-pro-orchestrator-argon");
+});
+
 test("describeSandbox defaults on for macOS and Linux and honors the repository toggle", () => {
   assert.equal(describeSandbox({}, "darwin").enabled, true);
   assert.equal(describeSandbox({}, "linux").enabled, true);

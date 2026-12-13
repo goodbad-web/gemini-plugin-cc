@@ -26,7 +26,7 @@ Why use it:
 
 - **A second opinion from another model family**, without leaving Claude Code or copying diffs around.
 - **Enforced read-only reviews.** A per-run tool guard limits reviews to reading files in your repository; it is not just an instruction in the prompt.
-- **Safe delegation.** Gemini can edit files in your working tree, but the guard blocks `git commit`, `git push`, and edits outside the repository.
+- **Safe delegation.** Gemini can edit files in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository.
 - **Background jobs** with status, results, cancel, and resume, the same workflow as OpenAI's Codex plugin.
 - **An optional review gate** that has Gemini review Claude's last turn before Claude Code stops.
 
@@ -51,7 +51,7 @@ Why use it:
 
 ## Requirements
 
-- **The Antigravity CLI `agy`.** The plugin looks for it on your `PATH`, in the Gemini app bundle, and in `~/.local/bin`, where the standalone installer puts it. Set `GEMINI_COMPANION_AGY_PATH` to use another binary. Tested with agy 1.3.5.
+- **The Antigravity CLI `agy`.** The plugin looks for it on your `PATH`, in the Gemini app bundle, and in `~/.local/bin`, where the standalone installer puts it. Set `GEMINI_COMPANION_AGY_PATH` to use another binary. Tested with agy 1.3.5 and 1.5.30.
 - **An agy sign-in** with a Google account that can use Antigravity. Usage counts against the quota of that account.
 - **Node.js 18.18 or later.** CI runs the tests on Node.js 18.18, 20, 22, 24, and 26.
 - macOS is the tested platform. The test suite also runs on Linux in CI, but real agy runs on Linux are not verified yet. Windows is untested, and the plugin's tool guard is off there.
@@ -275,7 +275,7 @@ agy runs in its own process group led by a small runner, [`scripts/agy-runner.mj
 agy has no per-run permission policy, but it runs `PreToolUse` hooks from a `.agents/hooks.json` in each workspace folder, before its own permission checks. For every run the plugin writes such a file into a temporary folder, passes that folder to agy with `--add-dir`, and removes it when the run ends. The hook calls [`scripts/agy-guard-hook.mjs`](plugins/gemini/scripts/agy-guard-hook.mjs), which denies a tool call with a reason or leaves it to agy. Gemini sees the reason and continues.
 
 - **Read-only runs** may only view files inside the repository. Everything else is denied: file edits, shell commands, web and browser tools, MCP tools, subagents, and reading outside the repository.
-- **Write-capable runs** may not run `git commit` or `git push`, edit files outside the repository and the temp folders, edit `.git`, or start subagents, which report back only after a headless run has ended.
+- **Write-capable runs** may not run `git commit` or `git push`, use file tools to edit files outside the repository and the temp folders or inside `.git`, or start subagents, which report back only after a headless run has ended.
 
 The guard also covers subagents' tool calls, and it lets agy read and write its own notes for the current conversation under `~/.gemini/antigravity-cli/brain`.
 
@@ -293,7 +293,7 @@ Reviews, the stop-gate review, and rescue runs without `--write` start agy witho
 
 agy gives the model no tool to list folders or search file contents; it does that with shell commands. Read-only Gemini can therefore only open files it knows about, so the plugin puts the repository's file list (tracked and untracked files that git does not ignore, up to 32 KB, starting with the folders of changed files when the list does not fit) into every read-only prompt. Without it, Gemini guesses file names: in one test the same read-only task took 384 seconds without the list and 35 seconds with it.
 
-Because read-only Gemini cannot run git, the plugin also puts the diff and the content of untracked files into review prompts. They share a budget of 1 MB. A diff over budget is cut at a file boundary, and the omitted files are listed so Gemini can read them with `view_file`. External diff drivers and `textconv` filters are disabled while the plugin collects the diff.
+Because read-only Gemini cannot run git, the plugin also puts the diff and the content of untracked files into review prompts. They share a budget of 1 MB. A diff over budget is cut at a file boundary, and the omitted files are listed so Gemini can read them with `read_file` or `view_file`. External diff drivers and `textconv` filters are disabled while the plugin collects the diff.
 
 The plugin also compares the git state before and after a read-only run and warns when files changed while it ran.
 
@@ -305,14 +305,15 @@ Web, browser, and MCP tools are available in write-capable runs unless `/gemini:
 
 ### Sandbox
 
-On macOS and Linux, write-capable runs also pass `--sandbox`, which turns on agy's terminal sandbox for the shell commands Gemini runs. With agy 1.3.5 on macOS, sandboxed commands:
+On macOS and Linux, write-capable runs also pass `--sandbox`, which turns on agy's terminal sandbox for the shell commands Gemini runs. With agy 1.5.30 on macOS, sandboxed commands:
 
-- cannot write anywhere in the repository, including `.git`, so `git commit` fails even without the guard;
-- can write to temp folders;
-- cannot read your home folder, for example `~/.zshrc` or `~/Library/Application Support`;
+- cannot write to the repository's `.git`, so `git commit` fails even without the guard;
+- can write to the rest of the repository and to temp folders, so builds that write there can run;
+- **can also write outside the repository**, for example create files directly in your home folder;
+- cannot open private folders such as `~/.ssh`, `~/.config`, and `~/Library/Application Support`, but can read other files in your home folder;
 - keep network access.
 
-Gemini's own file tools are not sandboxed; the tool guard limits where they write. Builds, installs, and tests that write into the repository fail inside the sandbox; when shell commands fail with "Operation not permitted", the run's warnings point to the switch below. Turn it off for a repository with `/gemini:setup --disable-sandbox`; commands then run with your user's permissions, and the guard's commit and push check is their only limit.
+Gemini's own file tools are not sandboxed; the tool guard limits where they write. agy 1.3.5 was stricter: sandboxed commands could not write to the repository or read the home folder, so builds and installs failed there. When shell commands fail with "Operation not permitted", the run's warnings point to the switch below. Turn it off for a repository with `/gemini:setup --disable-sandbox`; commands then run with your user's permissions, and the guard's commit and push check is their only limit.
 
 Read-only runs do not pass `--sandbox`, because they cannot run commands.
 
@@ -339,7 +340,7 @@ Install the Antigravity CLI and sign in with `agy` and `/login`, then install th
 
 ### Does it work with a personal Google account?
 
-Yes, as long as Antigravity accepts the account and its location. The plugin is tested with a personal Google account on agy 1.3.5.
+Yes, as long as Antigravity accepts the account and its location. The plugin is tested with a personal Google account on agy 1.3.5 and 1.5.30.
 
 ### Why does it use the Antigravity CLI and not Gemini CLI?
 
@@ -351,7 +352,7 @@ It is a fork of it with the same commands and job workflow, but it calls Gemini 
 
 ### Can Gemini change my files, commit, or push?
 
-Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks `git commit`, `git push`, and edits outside the repository and temp folders. The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
+Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository and temp folders. Shell commands can still write elsewhere; see [Sandbox](#sandbox). The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
 
 ### What does the plugin send to Google?
 
@@ -419,7 +420,7 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `agy cannot use this model` | Your account or plan does not offer the model, for example Gemini 4 on a plan without it. The message lists the models agy offers when agy names them; `--model pro` and `--model flash` fall back to them. |
 | `agy lists no Gemini 4 model` (from `/gemini:setup`) | Update agy with `agy update`. If Gemini 4 still does not appear, your account or plan does not offer it. |
 | `agy did not load the plugin's tool guard` | The installed agy no longer loads the guard. Update the plugin, and report your agy version if that does not help. |
-| `shell command(s) failed with "Operation not permitted"` | agy's sandbox keeps commands from writing to the repository. Run `/gemini:setup --disable-sandbox` if Gemini needs to build or install. |
+| `shell command(s) failed with "Operation not permitted"` | agy's sandbox blocked the command. It protects `.git` and private folders such as `~/Library/Application Support`, and on agy 1.3 the whole repository. Run `/gemini:setup --disable-sandbox` if Gemini's commands need that access. |
 | `Gemini did not return valid structured JSON` | The review model answered in prose. Rerun the review, or pick another model with `--model`. |
 | `... is still running: this command stopped following it` | The run took longer than the command waits. Use the `/gemini:status <id> --wait` and `/gemini:result <id>` commands the message lists; see [Long runs](#long-runs). |
 

@@ -145,7 +145,7 @@ test("setup warns about agy versions the plugin has not verified", () => {
   const payload = JSON.parse(companion(["setup", "--json"], { cwd: ROOT, env }).stdout);
 
   assert.equal(payload.ready, true);
-  assert.ok(payload.warnings.some((warning) => /agy 1\.4\.0 has not been verified with this plugin version \(verified: 1\.3\.5\)/.test(warning)));
+  assert.ok(payload.warnings.some((warning) => /agy 1\.4\.0 has not been verified with this plugin version \(verified: 1\.3\.5, 1\.5\.30\)/.test(warning)));
 });
 
 test("setup explains how to get agy when it is missing", () => {
@@ -450,7 +450,7 @@ test("read-only tasks stay read-only and resolve --model flash", () => {
   const invocation = lastInvocation(binDir);
   assertReadOnly(invocation);
   // agy's model cannot list folders, so read-only tasks start with the limits and the file list.
-  assert.match(invocation.prompt, /^<read_only_run>\nThis run is read-only\. You can read files inside .+ with view_file\./);
+  assert.match(invocation.prompt, /^<read_only_run>\nThis run is read-only\. You can read files inside .+ with read_file or view_file\./);
   assert.match(invocation.prompt, /Files in the repository:\nREADME\.md\n<\/read_only_run>\n\nexplain the build$/);
   assert.equal(flagValue(invocation.args, "--model"), "gemini-3.8-flash");
 });

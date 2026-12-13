@@ -272,7 +272,7 @@ function formatUntrackedFile(cwd, relativePath) {
     return `### ${relativePath}\n(skipped: not a regular file)`;
   }
   if (stat.size > MAX_UNTRACKED_BYTES) {
-    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit; read it with view_file if needed)`;
+    return `### ${relativePath}\n(skipped: ${stat.size} bytes exceeds ${MAX_UNTRACKED_BYTES} byte limit; read it with read_file or view_file if needed)`;
   }
 
   let buffer;
@@ -323,7 +323,7 @@ function formatUntrackedFilesWithinBudget(cwd, files, budgetBytes) {
   }
   if (omittedFiles.length > 0) {
     blocks.push(
-      `(${omittedFiles.length} more untracked file(s) not inlined: the review budget is exhausted. They are listed under "Files Without Inline Diff"; read them with view_file.)`
+      `(${omittedFiles.length} more untracked file(s) not inlined: the review budget is exhausted. They are listed under "Files Without Inline Diff"; read them with read_file or view_file.)`
     );
   }
   return { body: blocks.join("\n\n"), omittedFiles };
@@ -464,11 +464,11 @@ function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranc
 
 function buildCollectionGuidance(details) {
   const base =
-    'This is a read-only run: you can read files inside the repository with view_file, but you cannot list folders, search file contents, run shell commands, edit files, or use the web. "Repository Files" in the repository context lists the files that exist.';
+    'This is a read-only run: you can read files inside the repository with read_file or view_file, but you cannot list folders, search file contents, run shell commands, edit files, or use the web. "Repository Files" in the repository context lists the files that exist.';
   if (!details.truncated) {
     return `Use the repository context as primary evidence. ${base}`;
   }
-  return `The diff in the repository context was truncated to fit the review budget. Files listed under "Files Without Inline Diff" changed but their diffs are omitted; read their current contents with view_file before drawing conclusions about them. ${base}`;
+  return `The diff in the repository context was truncated to fit the review budget. Files listed under "Files Without Inline Diff" changed but their diffs are omitted; read their current contents with read_file or view_file before drawing conclusions about them. ${base}`;
 }
 
 export function collectReviewContext(cwd, target, options = {}) {

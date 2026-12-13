@@ -55,7 +55,7 @@ export const DEFAULT_CONTINUE_PROMPT =
 export const VALID_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 // agy versions that passed `npm run test:live` with this plugin version. The plugin relies on
 // undocumented agy behavior (hook discovery, event shapes), so setup flags any other version.
-export const VERIFIED_AGY_VERSIONS = Object.freeze(["1.3.5"]);
+export const VERIFIED_AGY_VERSIONS = Object.freeze(["1.3.5", "1.5.30"]);
 export const WRITE_TASK_CONSTRAINTS = [
   "<operating_constraints>",
   "Claude Code started this task and reviews your changes afterwards.",
@@ -88,12 +88,13 @@ export const READ_ONLY_SETTINGS = Object.freeze({
 const MAX_STDERR_CHARS = 64 * 1024;
 const MAX_NON_JSON_LINES = 40;
 const TERMINATE_GRACE_MS = 2000;
-const READ_TOOLS = new Set(["view_file", "list_dir", "find_by_name", "grep_search", "read_resource", "list_resources"]);
+// Gemini 4 models on agy 1.5 use read_file, write_file, and edit_file; agy 1.3 used the other names.
+const READ_TOOLS = new Set(["read_file", "view_file", "list_dir", "find_by_name", "grep_search", "read_resource", "list_resources"]);
 const WEB_TOOLS = new Set(["search_web", "read_url_content", "open_browser_url", "read_browser_page"]);
-const EDIT_TOOLS = new Set(["write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"]);
+const EDIT_TOOLS = new Set(["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"]);
 const COMMAND_TOOLS = new Set(["run_command", "send_command_input"]);
 // Control steps that say nothing useful in progress output.
-const QUIET_TOOLS = new Set(["finish", "wait", "wait_5_seconds"]);
+const QUIET_TOOLS = new Set(["finish", "wait", "wait_5_seconds", "update_steps"]);
 // Actions whose allow rules let a run change files or reach outside the repository.
 const RISKY_ALLOW_ACTIONS = ["write_file", "command", "unsandboxed", "execute_url", "mcp"];
 
@@ -373,6 +374,12 @@ const MODEL_SHORTCUTS = Object.freeze({
 
 export const MODEL_SHORTCUT_NAMES = Object.freeze(Object.keys(MODEL_SHORTCUTS));
 
+// Orchestrator entries (gemini-pro-orchestrator-argon, "Orchestrator (Argon)") plan with one model
+// and execute with another. Their names carry family names, but a shortcut means a single model.
+function isOrchestratorModel(entry) {
+  return /orchestrator/i.test(`${entry.slug} ${entry.name ?? ""}`);
+}
+
 export function isModelShortcut(model) {
   return Object.hasOwn(MODEL_SHORTCUTS, String(model ?? "").trim().toLowerCase());
 }
@@ -382,7 +389,7 @@ export function isModelShortcut(model) {
  * Neon, Carbon, or Argon model and otherwise the first Pro model, `flash` to the first Gemini 4
  * Hydrogen model and otherwise the first Flash model, and `neon`, `hydrogen`, `carbon`, and
  * `argon` to that family. `agy models` lists newer models first, and only models the account can
- * use. Any other value is passed through unchanged.
+ * use. Orchestrator entries never match. Any other value is passed through unchanged.
  */
 export function resolveModelAlias(model, models) {
   const requested = String(model ?? "").trim();
@@ -393,11 +400,12 @@ export function resolveModelAlias(model, models) {
   if (!families) {
     return requested;
   }
+  const candidates = models.filter((entry) => !isOrchestratorModel(entry));
   for (const family of families) {
     // Slugs do not always carry the family name (an Argon preview was gemini-launch-candidate-high),
     // so the display name counts too.
     const word = new RegExp(`\\b${family}\\b`, "i");
-    const match = models.find((entry) => entry.slug.toLowerCase().includes(`-${family}`) || word.test(entry.name ?? ""));
+    const match = candidates.find((entry) => entry.slug.toLowerCase().includes(`-${family}`) || word.test(entry.name ?? ""));
     if (match) {
       return baseModelName(match.slug);
     }
@@ -1038,7 +1046,7 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   if (write && options.sandbox && finished.sandboxDeniedCommands.length > 0) {
     const commands = [...new Set(finished.sandboxDeniedCommands)].slice(0, 3).map((command) => `\`${shorten(command, 60)}\``);
     warnings.push(
-      `${finished.sandboxDeniedCommands.length} shell command(s) failed with "Operation not permitted" (${commands.join(", ")}), most likely because agy's sandbox keeps commands from writing to the repository and your home folder. If Gemini needs to build, install, or write files with commands here, run \`/gemini:setup --disable-sandbox\` for this repository.`
+      `${finished.sandboxDeniedCommands.length} shell command(s) failed with "Operation not permitted" (${commands.join(", ")}), most likely because agy's sandbox blocked them: it protects .git and private folders such as ~/Library/Application Support, and on agy 1.3 the whole repository. If Gemini's commands need that access here, run \`/gemini:setup --disable-sandbox\` for this repository.`
     );
   }
   if (guard && !guardLoaded && !error && finished.result) {

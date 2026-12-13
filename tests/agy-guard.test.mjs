@@ -79,6 +79,42 @@ test("write runs block commits, pushes, edits outside the repository, .git edits
   assert.equal(decide("write", root, guardDir, "view_file", { AbsolutePath: "/etc/hosts" }), null);
 });
 
+// Gemini 4 models on agy 1.5 get read_file, write_file, and edit_file, with the target in `Path`,
+// and each MCP tool under its own mcp_<server>_<tool> name.
+test("the guard covers the tool names of Gemini 4 models", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+
+  assert.equal(decide("read-only", root, guardDir, "read_file", { Path: path.join(root, "src", "app.js") }), null);
+  assert.equal(decide("read-only", root, guardDir, "update_steps", { steps: [{ status: "pending", title: "Read" }] }), null);
+  assert.match(decide("read-only", root, guardDir, "read_file", { Path: "~/.ssh/id_rsa" }).reason, /Reading outside the repository is disabled/);
+  for (const name of ["write_file", "edit_file"]) {
+    assert.match(decide("read-only", root, guardDir, name, { Path: path.join(root, "a.js") }).reason, /file edits and shell commands are disabled/, name);
+    for (const mode of ["write", "write-offline"]) {
+      assert.equal(decide(mode, root, guardDir, name, { Path: path.join(root, "a.js") }), null, name);
+      assert.match(decide(mode, root, guardDir, name, { Path: "~/.zshrc" }).reason, /Edits outside the repository are blocked/, name);
+      assert.match(decide(mode, root, guardDir, name, { Path: path.join(root, ".git", "config") }).reason, /inside \.git are blocked/, name);
+    }
+  }
+
+  // toolSummary is prose about the command, not part of it.
+  const command = (CommandLine, toolSummary) => decide("write", root, guardDir, "run_command", { CommandLine, WaitMsBeforeAsync: 5000, toolSummary });
+  assert.equal(command("git log --oneline -5", "Show recent git commit history"), null);
+  assert.match(command("git commit -am x", "Save work").reason, /blocks `git commit`/);
+  // manage_task can type into a running shell.
+  assert.match(decide("write", root, guardDir, "manage_task", { Action: "send_input", Input: "git push\n", TaskId: "c/task-2" }).reason, /blocks `git push`/);
+  assert.equal(decide("write", root, guardDir, "manage_task", { Action: "list" }), null);
+  assert.equal(decide("read-only", root, guardDir, "manage_task", { Action: "list" })?.decision, "deny");
+
+  const mcpTool = "mcp_context7_context7_query-docs";
+  assert.match(decide("read-only", root, guardDir, mcpTool).reason, /Network and MCP tools are disabled/);
+  assert.match(decide("write-offline", root, guardDir, mcpTool).reason, /turned off for write runs in this repository/);
+  assert.equal(decide("write", root, guardDir, mcpTool), null);
+  for (const name of ["run_workflow", "swarm"]) {
+    assert.match(decide("write", root, guardDir, name).reason, /Subagents are disabled/, name);
+  }
+});
+
 test("both modes may use agy's own folder for the current conversation", () => {
   const root = makeWorkspace();
   const guardDir = fs.realpathSync(makeTempDir());

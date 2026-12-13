@@ -189,7 +189,7 @@ function buildReadOnlyTaskPrompt(workspaceRoot, prompt) {
   const listing = formatFileListing(listRepositoryFiles(workspaceRoot, { priorityFiles: listChangedFiles(workspaceRoot) }));
   return [
     "<read_only_run>",
-    `This run is read-only. You can read files inside ${workspaceRoot} with view_file. You cannot list folders, search file contents, run shell commands, edit files, use the web, or start subagents.`,
+    `This run is read-only. You can read files inside ${workspaceRoot} with read_file or view_file. You cannot list folders, search file contents, run shell commands, edit files, use the web, or start subagents.`,
     ...(listing ? ["", "Files in the repository:", listing] : []),
     "</read_only_run>",
     "",

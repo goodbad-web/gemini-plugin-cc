@@ -9,8 +9,8 @@
  * - read-only runs may only view files inside the repository. Everything
  *   else, including web and MCP tools, is denied with a reason, so Gemini keeps working
  *   instead of ending the run on agy's headless auto-deny.
- * - write runs may not run `git commit` or `git push`, edit files outside the repository and
- *   temporary folders, edit `.git`, or start subagents, which report back only after a
+ * - write runs may not run `git commit` or `git push`, use file tools to edit files outside the
+ *   repository and temporary folders or inside `.git`, or start subagents, which report back only after a
  *   headless run has ended.
  *
  * A silent hook leaves the decision to agy. A hook that fails prints a deny decision instead.
@@ -41,11 +41,16 @@ const DENIAL_LOG = "denials.jsonl";
 const LIVENESS_MARKER = "invoked";
 const STALE_GUARD_AGE_MS = 24 * 60 * 60 * 1000;
 
-const READ_ONLY_TOOLS = new Set(["view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait", "wait_5_seconds", "list_permissions"]);
+// agy 1.5 gives Gemini 4 models read_file, write_file, and edit_file. agy 1.3 used view_file,
+// write_to_file, and the other names. Keep both.
+const READ_ONLY_TOOLS = new Set(["read_file", "view_file", "list_dir", "find_by_name", "grep_search", "finish", "wait", "wait_5_seconds", "list_permissions", "update_steps"]);
 const NETWORK_TOOLS = new Set(["read_url_content", "search_web", "open_browser_url", "read_browser_page", "list_browser_pages", "call_mcp_tool", "read_resource", "list_resources"]);
-const EDIT_TOOLS = new Set(["write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"]);
-const COMMAND_TOOLS = new Set(["run_command", "send_command_input", "notebook_execution"]);
-const SUBAGENT_TOOLS = new Set(["define_subagent", "invoke_subagent", "manage_subagents", "browser_subagent"]);
+const EDIT_TOOLS = new Set(["write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "sed_file", "notebook_edit"]);
+// manage_task can send input to a command that is still running.
+const COMMAND_TOOLS = new Set(["run_command", "send_command_input", "manage_task", "notebook_execution"]);
+// Arguments that describe a command in prose and must not be read as shell.
+const DESCRIPTIVE_ARGS = new Set(["toolSummary"]);
+const SUBAGENT_TOOLS = new Set(["define_subagent", "invoke_subagent", "manage_subagents", "browser_subagent", "run_workflow", "swarm"]);
 const GUARDED_GIT_SUBCOMMANDS = new Set(["commit", "push"]);
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
@@ -141,14 +146,19 @@ function temporaryRoots() {
   return [...new Set([os.tmpdir(), "/tmp"].map((directory) => realpathLoose(directory)))];
 }
 
+// agy 1.5 declares each MCP tool under its own mcp_<server>_<tool> name.
+function isNetworkTool(toolName) {
+  return NETWORK_TOOLS.has(toolName) || toolName.startsWith("browser_") || toolName.startsWith("mcp_");
+}
+
 function insideArtifactDir(context, target) {
   return Boolean(context.artifactDir) && isInside(context.artifactDir, target);
 }
 
 function decideReadOnly(toolName, args, context) {
-  const readHint = `Read files inside ${context.workspaceRoot} with view_file, and answer from what you can read.`;
+  const readHint = `Read files inside ${context.workspaceRoot} with your file-reading tool (read_file or view_file), and answer from what you can read.`;
   if (!READ_ONLY_TOOLS.has(toolName)) {
-    if (NETWORK_TOOLS.has(toolName) || toolName.startsWith("browser_")) {
+    if (isNetworkTool(toolName)) {
       return deny(`Network and MCP tools are disabled in this read-only run. ${readHint}`);
     }
     if (EDIT_TOOLS.has(toolName) || COMMAND_TOOLS.has(toolName)) {
@@ -166,7 +176,7 @@ function decideReadOnly(toolName, args, context) {
 }
 
 function decideWrite(toolName, args, context) {
-  if (context.offline && (NETWORK_TOOLS.has(toolName) || toolName.startsWith("browser_"))) {
+  if (context.offline && isNetworkTool(toolName)) {
     return deny(
       "Web, browser, and MCP tools are turned off for write runs in this repository; `/gemini:setup --enable-web` turns them back on. Work from the repository's files."
     );
@@ -175,8 +185,9 @@ function decideWrite(toolName, args, context) {
     return deny("Subagents are disabled in Gemini plugin runs: they report back after this headless run has ended. Do the work directly.");
   }
   if (COMMAND_TOOLS.has(toolName)) {
-    const commandText = Object.values(args ?? {})
-      .filter((value) => typeof value === "string")
+    const commandText = Object.entries(args ?? {})
+      .filter(([key, value]) => typeof value === "string" && !DESCRIPTIVE_ARGS.has(key))
+      .map(([, value]) => value)
       .join("\n");
     const guarded = findGuardedGitCommand(commandText);
     if (guarded) {
@@ -404,7 +415,7 @@ export function describeGuard(platform = process.platform) {
         enabled: true,
         label: "on",
         detail:
-          "Read-only runs may only read files inside the repository. Write runs cannot run git commit or git push, edit files outside the repository and temp folders, or start subagents."
+          "Read-only runs may only read files inside the repository. Write runs cannot run git commit or git push, edit files outside the repository and temp folders with file tools, or start subagents."
       };
 }
 

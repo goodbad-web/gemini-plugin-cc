@@ -20,12 +20,15 @@ Fixes and changes taken from open pull requests of OpenAI's codex-plugin-cc, ada
 
 Gemini 4 and agy 1.5:
 
-- `--model pro` picks Gemini 4 Neon, then Carbon or Argon, before older Pro models, and `--model flash` picks Gemini 4 Hydrogen before older Flash models. Gemini 4 slugs carry these code names instead of "pro" and "flash", so the shortcuts skipped them before. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that model, and the shortcuts match display names as well as slugs.
+- `--model pro` picks Gemini 4 Neon, then Carbon or Argon, before older Pro models, and `--model flash` picks Gemini 4 Hydrogen before older Flash models. Gemini 4 slugs carry these code names instead of "pro" and "flash", so the shortcuts skipped them before. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that model, and the shortcuts match display names as well as slugs. They never pick agy's Orchestrator entries, whose names contain the same code names (`gemini-pro-orchestrator-argon`); pass the full name to use one.
 - `--effort` is fitted to the efforts `agy models` lists for the chosen model, for example `max` becomes `xhigh` on Neon and `xhigh` becomes `high` on Carbon, and the output says so. Before, agy rejected the run.
 - On an agy that offers `--settings` (1.4.10 and later), read-only runs pass session settings that turn off agy 1.5.7's default Auto mode, which approves workspace edits and vetted commands without asking. The tool guard still blocks them first; this is a second barrier.
 - New agy error messages are explained: a model the account cannot use (with the models agy lists), insufficient prepaid balance or credits, and Terms of Service refusals. A reply that arrived before a time limit no longer counts as a timeout when agy is slow to exit.
 - `/gemini:setup` warns when agy lists no Gemini 4 model for the account.
-- Behavior on agy 1.5 is not verified yet: setup still marks versions other than 1.3.5 as unverified until `npm run test:live` passes on them.
+- The tool guard knows the tool names Gemini 4 models use: `read_file`, `write_file`, `edit_file`, `run_workflow`, `swarm`, and `mcp_<server>_<tool>`. Before, read-only runs could not open any file, write runs could edit files outside the repository and in `.git` with the file tools and start swarms and workflows, and `--disable-web` did not cover MCP tools.
+- The commit and push check also covers input sent to a running command with `manage_task`, and no longer blocks a harmless command whose description mentions a commit or push.
+- agy 1.5.30's sandbox is looser than 1.3.5's: shell commands in write runs can write to the repository and to places outside it, such as your home folder. `.git` and private folders such as `~/.ssh` stay protected. The README, [SECURITY.md](../../SECURITY.md), and the "Operation not permitted" warning describe the new limits, and the live sandbox test now checks that commands cannot write to `.git`.
+- Verified with agy 1.5.30 on macOS: the live contract suite passes with Gemini 4 Neon and Gemini 4 Hydrogen.
 
 ## 1.1.1
 

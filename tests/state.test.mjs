@@ -171,3 +171,33 @@ test("a state lock left by a dead process is broken at once", () => {
   assert.deepEqual(loadState(workspace).jobs.map((job) => job.id), ["job-after-crash"]);
   assert.equal(fs.existsSync(lockDir), false);
 });
+
+const STATE_URL = new URL("../plugins/gemini/scripts/lib/state.mjs", import.meta.url).href;
+
+function fallbackRootIn(tmpdir) {
+  const script = `import { resolveFallbackStateRoot } from ${JSON.stringify(STATE_URL)}; console.log(resolveFallbackStateRoot(${JSON.stringify(tmpdir)}));`;
+  return spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" });
+}
+
+test("the temp state folder is private to the user", { skip: process.platform === "win32" }, () => {
+  const tmp = fs.realpathSync(makeTempDir());
+  const result = fallbackRootIn(tmp);
+  assert.equal(result.status, 0, result.stderr);
+  const root = result.stdout.trim();
+  assert.equal(root, path.join(tmp, `gemini-companion-${process.getuid()}`));
+  assert.equal(fs.statSync(root).mode & 0o777, 0o700);
+
+  // A folder that others can read is tightened.
+  fs.chmodSync(root, 0o755);
+  assert.equal(fallbackRootIn(tmp).status, 0);
+  assert.equal(fs.statSync(root).mode & 0o777, 0o700);
+});
+
+test("the temp state folder is refused when it is a symlink", { skip: process.platform === "win32" }, () => {
+  const tmp = fs.realpathSync(makeTempDir());
+  const elsewhere = makeTempDir();
+  fs.symlinkSync(elsewhere, path.join(tmp, `gemini-companion-${process.getuid()}`));
+  const result = fallbackRootIn(tmp);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Refusing to keep Gemini job state in .*: it is a symlink/);
+});

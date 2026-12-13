@@ -10,7 +10,11 @@ const STATE_VERSION = 1;
 // calls only see what SessionStart hooks wrote to the shared CLAUDE_ENV_FILE. Other plugins
 // export CLAUDE_PLUGIN_DATA there too, so this plugin uses its own variable name.
 export const PLUGIN_DATA_ENV = "GEMINI_COMPANION_PLUGIN_DATA";
-const FALLBACK_STATE_ROOT_DIR = path.join(os.tmpdir(), "gemini-companion");
+// Without the plugin data folder, state goes into the temp folder. On Linux that is the shared /tmp,
+// so the folder is per user, private, and must be owned by the current user: another user who
+// created it first could otherwise read job logs or plant a state.json that turns off the sandbox.
+const FALLBACK_STATE_ROOT_NAME = "gemini-companion";
+let verifiedFallbackRoot = null;
 const STATE_FILE_NAME = "state.json";
 // Settings that apply to every repository. Per-repository settings live in state.json.
 const SHARED_SETTINGS_FILE_NAME = "settings.json";
@@ -27,6 +31,40 @@ const LOCK_TIMEOUT_MS = 60000;
 const LOCK_STALE_MS = 60000;
 const LOCK_OWNERLESS_MS = 2000;
 const LOCK_RETRY_MS = 15;
+
+/**
+ * Returns the private temp folder for state outside a Claude Code session, creating it if needed.
+ * Refuses a folder that is a symlink or belongs to another user.
+ */
+export function resolveFallbackStateRoot(tmpdir = os.tmpdir()) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  // Windows has no uids, and its temp folder is per user already.
+  if (uid === null) {
+    return path.join(tmpdir, FALLBACK_STATE_ROOT_NAME);
+  }
+  const directory = path.join(tmpdir, `${FALLBACK_STATE_ROOT_NAME}-${uid}`);
+  if (verifiedFallbackRoot === directory) {
+    return directory;
+  }
+  try {
+    fs.mkdirSync(directory, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code !== "EEXIST") {
+      throw error;
+    }
+  }
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory() || stat.uid !== uid) {
+    throw new Error(
+      `Refusing to keep Gemini job state in ${directory}: it is ${stat.isSymbolicLink() ? "a symlink" : stat.isDirectory() ? "owned by another user" : "not a folder"}. Remove it, or run the plugin from Claude Code, which gives it a private data folder.`
+    );
+  }
+  if ((stat.mode & 0o077) !== 0) {
+    fs.chmodSync(directory, 0o700);
+  }
+  verifiedFallbackRoot = directory;
+  return directory;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -139,7 +177,7 @@ export function resolveStateDir(cwd) {
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
   const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
+  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : resolveFallbackStateRoot();
   return path.join(stateRoot, `${slug}-${hash}`);
 }
 
@@ -286,7 +324,7 @@ export function getConfig(cwd) {
 }
 
 function resolveSharedSettingsFile() {
-  return path.join(process.env[PLUGIN_DATA_ENV] || FALLBACK_STATE_ROOT_DIR, SHARED_SETTINGS_FILE_NAME);
+  return path.join(process.env[PLUGIN_DATA_ENV] || resolveFallbackStateRoot(), SHARED_SETTINGS_FILE_NAME);
 }
 
 /**

@@ -132,7 +132,10 @@ test("rescue command absorbs continue semantics and routes through the Gemini su
   assert.match(agent, /^model: inherit$/m);
   assert.match(agent, /Proactively use for a read-only second opinion/);
   assert.match(agent, /Add `--write` only when the forwarded request contains `--write`/);
-  assert.match(agent, /<<'GEMINI_TASK'/);
+  assert.match(agent, /<<'GEMINI_TASK_[0-9a-f]{8}'/);
+  // A fixed delimiter would let a line of task text end the heredoc and run the rest as shell.
+  assert.match(agent, /delimiter unique for every call/);
+  assert.match(agent, /no line of the task text equals the delimiter/);
   assert.match(rescue, /add `--write` to the forwarded request unless the user asked for read-only work/i);
   assert.match(agent, /Return the stdout of the `gemini-companion` command exactly as-is/i);
   assert.match(agent, /If the Bash call fails or Gemini cannot be invoked, return nothing/i);
@@ -172,7 +175,8 @@ test("internal docs use task terminology and Gemini prompting guidance", () => {
   const promptingSkill = read("skills/gemini-prompting/SKILL.md");
   const promptRecipes = read("skills/gemini-prompting/references/gemini-prompt-recipes.md");
 
-  assert.match(runtimeSkill, /gemini-companion\.mjs" task --write <<'GEMINI_TASK'/);
+  assert.match(runtimeSkill, /gemini-companion\.mjs" task --write <<'GEMINI_TASK_[0-9a-f]{8}'/);
+  assert.match(runtimeSkill, /new delimiter for every call/);
   assert.match(runtimeSkill, /Never pass the task text as a command-line argument/);
   assert.match(runtimeSkill, /Use `task` for every rescue request/i);
   assert.match(runtimeSkill, /task --resume-last/i);

@@ -10,6 +10,7 @@ import {
   createAgyGuard,
   decideToolCall,
   describeGuard,
+  findAutoRunFiles,
   describeIncompleteRun,
   findGuardedGitCommand,
   GUARD_FAILURE_DECISION,
@@ -564,4 +565,98 @@ test("the guard folder goes where sandboxed commands cannot write", skipOnWindow
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("the commit check covers commands that make, move, or publish commits, and git aliases", () => {
+  for (const [command, expected] of [
+    ["git commit-tree HEAD^{tree} -m x", "git commit-tree"],
+    ["git merge feature", "git merge"],
+    ["git cherry-pick abc123", "git cherry-pick"],
+    ["git revert HEAD", "git revert"],
+    ["git rebase -i main", "git rebase"],
+    ["git am < fix.patch", "git am"],
+    ["git pull origin main", "git pull"],
+    ["git update-ref refs/heads/main abc123", "git update-ref"],
+    ["git send-pack origin main", "git send-pack"],
+    // The shell drops quotes and backslashes.
+    ["g\\it commit -m x", "git commit"],
+    ["git com''mit -m x", "git commit"],
+    ["\"git\" \"push\"", "git push"],
+    // Aliases defined on the command line, in git config, or through the environment.
+    ["git -c alias.c=commit c -m x", "git config alias.*"],
+    ["git config --global alias.ci commit", "git config alias.*"],
+    ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c GIT_CONFIG_VALUE_0=commit git c", "git config alias.*"]
+  ]) {
+    assert.equal(findGuardedGitCommand(command), expected, command);
+  }
+  for (const command of ["git log --oneline", "git merge-base HEAD main", "git status", "git diff --stat", "echo alias.x", "git stash"]) {
+    assert.equal(findGuardedGitCommand(command), null, command);
+  }
+});
+
+test("on macOS and Windows the guard denies .git and settings paths in any case", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const edit = (platform, Path) => decideToolCall({ mode: "write", workspaceRoot: root, guardDir, platform, toolCall: { name: "write_file", args: { Path } } });
+
+  for (const platform of ["darwin", "win32"]) {
+    assert.match(edit(platform, path.join(root, ".GIT", "hooks", "pre-commit"))?.reason ?? "allowed", /inside \.git are blocked/, platform);
+    assert.match(edit(platform, path.join(root, ".Agents", "Hooks.json"))?.reason ?? "allowed", /hooks\.json are blocked/, platform);
+    assert.match(edit(platform, path.join(root, ".Claude", "Settings.json"))?.reason ?? "allowed", /\.claude\/settings\.json are blocked/, platform);
+  }
+  // On Linux those are different folders from .git, so they are ordinary repository files.
+  assert.equal(edit("linux", path.join(root, ".GIT", "hooks", "pre-commit")), null);
+});
+
+test("write runs cannot edit Claude Code's hook and MCP settings with file tools", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  for (const file of [".claude/settings.json", ".claude/settings.local.json", ".mcp.json"]) {
+    assert.match(decide("write", root, guardDir, "write_file", { Path: path.join(root, file) })?.reason ?? "allowed", /outside agy's sandbox/, file);
+  }
+  // Other project files of Claude Code stay editable; the run reports them instead.
+  assert.equal(decide("write", root, guardDir, "write_file", { Path: path.join(root, ".claude", "commands", "x.md") }), null);
+  assert.equal(decide("write", root, guardDir, "write_file", { Path: path.join(root, "CLAUDE.md") }), null);
+});
+
+test("findAutoRunFiles picks out files that other tools run or load", () => {
+  assert.deepEqual(
+    findAutoRunFiles([
+      ".claude/settings.json",
+      ".claude/commands/x.md",
+      ".mcp.json",
+      "CLAUDE.md",
+      "docs/CLAUDE.md",
+      ".agents/rules.md",
+      ".envrc",
+      ".vscode/tasks.json",
+      ".github/workflows/ci.yml",
+      ".husky/pre-commit",
+      "package.json",
+      "web/package.json",
+      "Makefile",
+      ".npmrc",
+      "src/app.js",
+      "README.md",
+      ".github/ISSUE_TEMPLATE/bug.yml",
+      "package-lock.json"
+    ]),
+    [
+      ".claude/settings.json",
+      ".claude/commands/x.md",
+      ".mcp.json",
+      "CLAUDE.md",
+      "docs/CLAUDE.md",
+      ".agents/rules.md",
+      ".envrc",
+      ".vscode/tasks.json",
+      ".github/workflows/ci.yml",
+      ".husky/pre-commit",
+      "package.json",
+      "web/package.json",
+      "Makefile",
+      ".npmrc"
+    ]
+  );
+  assert.deepEqual(findAutoRunFiles(null), []);
 });

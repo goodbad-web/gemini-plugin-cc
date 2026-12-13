@@ -9,7 +9,10 @@ export function runCommand(command, args = [], options = {}) {
     input: options.input,
     maxBuffer: options.maxBuffer,
     stdio: options.stdio ?? "pipe",
-    shell: options.shell ?? (process.platform === "win32" ? (process.env.SHELL || true) : false),
+    // Never through a shell, on Windows either: cmd.exe would interpret characters in the arguments,
+    // which include repository paths and model names. agy.exe, git.exe, and taskkill.exe start
+    // directly.
+    shell: options.shell ?? false,
     windowsHide: true
   });
 

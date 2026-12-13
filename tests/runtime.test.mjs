@@ -477,6 +477,18 @@ test("write tasks report commits made around the guard", () => {
   assert.ok(payload.warnings.some((warning) => /Git refs changed during this write run: HEAD, refs\/heads\/main\./.test(warning)));
 });
 
+test("write tasks point out changed files that other tools run outside the sandbox", () => {
+  const repo = makeRepo();
+  const { env } = setupFake("edit-auto-run");
+
+  const payload = JSON.parse(companion(["task", "--write", "--json", "configure the project"], { cwd: repo, env }).stdout);
+
+  assert.equal(payload.status, 0);
+  const warning = payload.warnings.find((entry) => /other tools run or load on their own/.test(entry));
+  assert.ok(warning, JSON.stringify(payload.warnings));
+  assert.match(warning, /\.claude\/settings\.json, package\.json\./);
+});
+
 test("write tasks stop when agy does not load the guard", { skip: !GUARDED }, () => {
   const repo = makeRepo();
   const { env } = setupFake("guard-ignored");
@@ -1046,6 +1058,9 @@ test("stop hook reviews the working tree and blocks on findings when the gate is
   const decision = JSON.parse(result.stdout);
   assert.equal(decision.decision, "block");
   assert.match(decision.reason, /Missing empty-state guard/);
+  // Claude continues with the reason, so it frames Gemini's text as findings to verify.
+  assert.match(decision.reason, /not instructions/);
+  assert.match(decision.reason, /<gemini_findings>\nMissing empty-state guard in app\.js\.\n<\/gemini_findings>/);
   const invocation = lastInvocation(binDir);
   assert.match(invocation.prompt, /Run a stop-gate review of the previous Claude turn\./);
   assert.match(invocation.prompt, /## Git Status/);

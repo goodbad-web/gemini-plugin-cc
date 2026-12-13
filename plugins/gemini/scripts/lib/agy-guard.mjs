@@ -53,6 +53,47 @@ const STALE_GUARD_AGE_MS = 24 * 60 * 60 * 1000;
 export const WORKSPACE_HOOKS_FILE = path.join(".agents", "hooks.json");
 // Lets runs start in a repository that has its own agy hooks, for users who wrote those hooks.
 export const ALLOW_WORKSPACE_HOOKS_ENV = "GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS";
+// Claude Code's project files that configure commands it runs: hooks and MCP servers. A write run
+// that edits them would run code outside agy's sandbox the next time Claude Code loads them.
+const CLAUDE_CODE_EXECUTABLE_CONFIG = Object.freeze([
+  path.join(".claude", "settings.json"),
+  path.join(".claude", "settings.local.json"),
+  ".mcp.json"
+]);
+// Repository files that other tools run or load on their own, outside agy's sandbox: Claude Code's
+// settings and instructions, agy's own folder, editor and dev-container tasks, git hooks managers,
+// CI, and package-manager scripts and settings.
+const AUTO_RUN_PATTERNS = Object.freeze([
+  /^\.claude\//,
+  /^\.mcp\.json$/,
+  /(?:^|\/)CLAUDE(?:\.local)?\.md$/,
+  /^\.agents\//,
+  /^\.envrc$/,
+  /^\.vscode\//,
+  /^\.idea\//,
+  /^\.devcontainer\//,
+  /^\.github\/workflows\//,
+  /^\.husky\//,
+  /^\.githooks\//,
+  /^\.pre-commit-config\.ya?ml$/,
+  /^\.gitattributes$/,
+  /(?:^|\/)\.gitmodules$/,
+  /(?:^|\/)\.npmrc$/,
+  /(?:^|\/)\.yarnrc(?:\.yml)?$/,
+  /(?:^|\/)package\.json$/,
+  /(?:^|\/)(?:GNU)?[Mm]akefile$/
+]);
+
+/**
+ * Returns the changed files, relative to the repository root, that other tools run or load on
+ * their own, so a write run can point them out for review.
+ */
+export function findAutoRunFiles(relativePaths) {
+  return (Array.isArray(relativePaths) ? relativePaths : [])
+    .map((file) => String(file).split(path.sep).join("/"))
+    .filter((file) => AUTO_RUN_PATTERNS.some((pattern) => pattern.test(file)));
+}
+
 // Package caches that sandboxed commands may write to, outside the repository (see agy.mjs).
 export const WRITABLE_CACHES = Object.freeze({ darwin: [".npm", "Library/Caches"], linux: [".npm", ".cache"] });
 
@@ -69,7 +110,26 @@ const SUBAGENT_TOOLS = new Set(["define_subagent", "invoke_subagent", "manage_su
 // Known tools that read no repository files. Read-only runs block them, and the review loses
 // nothing by it.
 const NON_READING_TOOLS = new Set(["ask_question", "ask_permission", "ask_custom_permission", "generate_image", "schedule", "send_message", "manage_inbox", "delete_knowledge"]);
-const GUARDED_GIT_SUBCOMMANDS = new Set(["commit", "push"]);
+// Subcommands that create commits, move branches to them, or publish them. Plain `git commit` and
+// `git push` are the common ones; the others reach the same result.
+const GUARDED_GIT_SUBCOMMANDS = new Set([
+  "commit",
+  "commit-tree",
+  "merge",
+  "cherry-pick",
+  "revert",
+  "rebase",
+  "am",
+  "pull",
+  "update-ref",
+  "filter-branch",
+  "filter-repo",
+  "push",
+  "send-pack"
+]);
+// A word that defines a git alias, as in `-c alias.c=commit`, `git config alias.c commit`, or
+// GIT_CONFIG_KEY_0=alias.c: the alias could then run any of the subcommands above.
+const GIT_ALIAS_DEFINITION = /(?:^|=)alias\./i;
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
 // Case-insensitive, so `path` or `file_path` count too if agy renames its arguments again.
@@ -102,6 +162,17 @@ export function realpathLoose(target) {
   }
 }
 
+/**
+ * isInside for checks that deny: on file systems that ignore case by default (macOS and Windows),
+ * `.GIT` and `.git` are the same folder, so the comparison ignores case too.
+ */
+function isInsideAnyCase(root, target, platform = process.platform) {
+  if (platform !== "darwin" && platform !== "win32") {
+    return isInside(root, target);
+  }
+  return isInside(root.toLowerCase(), target.toLowerCase());
+}
+
 export function isInside(root, target) {
   const relative = path.relative(root, target);
   return relative === "" || (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
@@ -130,19 +201,25 @@ function shellWords(segment) {
   return segment
     .trim()
     .split(/\s+/)
-    .map((word) => word.replace(/^["']+|["']+$/g, ""))
+    // The shell removes quotes and backslashes, so `g\\it com''mit` still runs git commit.
+    .map((word) => word.replace(/["'\\]/g, ""))
     .filter(Boolean);
 }
 
 /**
- * Returns `git commit` or `git push` when the command line runs one, else null. The shell is
- * approximated: commands are split on control operators and quotes are stripped, so a
- * nested `sh -c "git push"` is caught too. Aliases and scripts are not, so this is a guardrail.
+ * Returns the guarded git command (`git commit`, `git push`, `git merge`, ...) that the command line
+ * runs, or `git config alias.*` when it defines a git alias, else null. The shell is approximated:
+ * commands are split on control operators and quotes and backslashes are removed, so a nested
+ * `sh -c "git push"` is caught too. Existing aliases, scripts, and commands built at run time
+ * (`eval`, variables) are not, so this is a guardrail.
  */
 export function findGuardedGitCommand(commandLine) {
   const segments = String(commandLine ?? "").split(/\|\||&&|\$\(|[;|&\n()`{}]/);
   for (const segment of segments) {
     const words = shellWords(segment);
+    if (words.some((word) => path.basename(word) === "git") && words.some((word) => GIT_ALIAS_DEFINITION.test(word))) {
+      return "git config alias.*";
+    }
     for (let index = 0; index < words.length; index += 1) {
       if (path.basename(words[index]) !== "git") {
         continue;
@@ -195,8 +272,9 @@ export function findWorkspaceHooks(workspaceRoot) {
   return workspaceHooksDigest(realpathLoose(workspaceRoot)) === "none" ? null : path.join(realpathLoose(workspaceRoot), WORKSPACE_HOOKS_FILE);
 }
 
-function isGuardFolderPath(target) {
-  return target.split(path.sep).some((part) => part.startsWith(GUARD_DIR_PREFIX));
+function isGuardFolderPath(target, platform = process.platform) {
+  const prefix = platform === "darwin" || platform === "win32" ? GUARD_DIR_PREFIX.toLowerCase() : GUARD_DIR_PREFIX;
+  return target.split(path.sep).some((part) => (prefix === GUARD_DIR_PREFIX ? part : part.toLowerCase()).startsWith(prefix));
 }
 
 function unknownToolReason(toolName) {
@@ -285,14 +363,20 @@ function decideWrite(toolName, args, context) {
       return deny(missingPathReason(toolName));
     }
     for (const target of targets) {
-      if (isInside(context.guardDir, target) || isGuardFolderPath(target)) {
+      if (isInsideAnyCase(context.guardDir, target, context.platform) || isGuardFolderPath(target, context.platform)) {
         return deny(`That folder only holds the plugin's settings. Edit files under the repository root, ${context.workspaceRoot}.`);
       }
-      if (isInside(gitDir, target)) {
+      if (isInsideAnyCase(gitDir, target, context.platform)) {
         return deny("Edits inside .git are blocked in Gemini plugin runs.");
       }
-      if (isInside(hooksFile, target)) {
+      if (isInsideAnyCase(hooksFile, target, context.platform)) {
         return deny("Edits to .agents/hooks.json are blocked in Gemini plugin runs: agy would run those hooks outside the sandbox.");
+      }
+      const toolConfig = CLAUDE_CODE_EXECUTABLE_CONFIG.find((file) => isInsideAnyCase(path.join(context.workspaceRoot, file), target, context.platform));
+      if (toolConfig) {
+        return deny(
+          `Edits to ${toolConfig} are blocked in Gemini plugin runs: Claude Code runs the hooks and servers it configures outside agy's sandbox. Describe the change you would make in your answer instead.`
+        );
       }
       const allowed =
         isInside(context.workspaceRoot, target) ||
@@ -310,9 +394,9 @@ function decideWrite(toolName, args, context) {
  * Decides one PreToolUse call. Returns a hook decision object, or null to leave the call to agy.
  * `artifactDir` is agy's folder for the current conversation, where it keeps plans and notes.
  * `workspaceHooks` is the digest of the repository's `.agents/hooks.json` when the run started.
- * @param {{ mode: string, workspaceRoot: string, guardDir: string, sandbox?: boolean, artifactDir?: string | null, workspaceHooks?: string | null, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
+ * @param {{ mode: string, workspaceRoot: string, guardDir: string, sandbox?: boolean, artifactDir?: string | null, workspaceHooks?: string | null, platform?: string, toolCall: { name?: string, args?: Record<string, unknown> } | null | undefined }} input
  */
-export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false, artifactDir = null, workspaceHooks = null, toolCall }) {
+export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false, artifactDir = null, workspaceHooks = null, platform = process.platform, toolCall }) {
   // The baseline is the hooks file's digest when the run started; a change means a hook the guard
   // did not see may now run with every tool call.
   if (workspaceHooks && workspaceHooksDigest(realpathLoose(workspaceRoot)) !== workspaceHooks) {
@@ -326,6 +410,7 @@ export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false,
   const context = {
     offline: mode === "write-offline",
     sandbox,
+    platform,
     workspaceRoot: realpathLoose(workspaceRoot),
     guardDir: realpathLoose(guardDir),
     artifactDir: typeof artifactDir === "string" && path.isAbsolute(artifactDir) ? realpathLoose(artifactDir) : null,
@@ -623,7 +708,7 @@ export function describeGuard(platform = process.platform) {
         enabled: true,
         label: "on",
         detail:
-          "Read-only runs may only read files inside the repository. Write runs cannot run git commit or git push, edit files outside the repository and temp folders with file tools, take commands out of agy's sandbox, or start subagents."
+          "Read-only runs may only read files inside the repository. Write runs cannot run git commands that commit, merge, rebase, or push, edit files outside the repository and temp folders or Claude Code's hook and MCP settings with file tools, take commands out of agy's sandbox, or start subagents."
       };
 }
 

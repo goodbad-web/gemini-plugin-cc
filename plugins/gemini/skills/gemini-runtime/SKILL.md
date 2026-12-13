@@ -11,10 +11,12 @@ Use this skill only inside the `gemini:gemini-rescue` subagent.
 Primary helper, with the task text on stdin:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task --write <<'GEMINI_TASK'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task --write <<'GEMINI_TASK_8f3c2a91'
 <task text>
-GEMINI_TASK
+GEMINI_TASK_8f3c2a91
 ```
+
+- Use a new delimiter for every call: `GEMINI_TASK_` plus 8 hex characters of your choice, and make sure no line of the task text equals it. Otherwise text from the task could end the heredoc and run as shell commands.
 
 - Runtime flags (`--write`, `--resume-last`, `--model`, `--effort`) go on the command line before the heredoc.
 - Never pass the task text as a command-line argument: quotes in it would need shell escaping, and some endpoint security tools kill processes with long command lines.

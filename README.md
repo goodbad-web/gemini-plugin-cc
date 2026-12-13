@@ -26,7 +26,7 @@ Why use it:
 
 - **A second opinion from another model family**, without leaving Claude Code or copying diffs around.
 - **Enforced read-only reviews.** A per-run tool guard limits reviews to reading files in your repository; it is not just an instruction in the prompt.
-- **Safe delegation.** Gemini can edit files in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository.
+- **Safe delegation.** Gemini can edit files in your working tree, but the guard blocks git commands that commit, merge, rebase, or push, and file-tool edits outside the repository.
 - **Background jobs** with status, results, cancel, and resume, the same workflow as OpenAI's Codex plugin.
 - **An optional review gate** that has Gemini review Claude's last turn before Claude Code stops.
 
@@ -216,6 +216,7 @@ It also manages three per-repository switches:
 
 When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini review of Claude's last turn against the current working tree. If that review finds issues, the stop is blocked so Claude can address them first. To keep the gate from trapping a session:
 
+- Claude receives the findings framed as another model's review to verify, not as instructions, because Gemini reads the repository and text in it can try to steer it.
 - After three blocks in a row in one session, the next stop goes through with a message that repeats the last finding.
 - If the review cannot run, for example because the sign-in expired, the quota is used up, or the review took longer than 13 minutes, the stop goes through with a message that says why.
 
@@ -303,13 +304,15 @@ agy runs in its own process group led by a small runner, [`scripts/agy-runner.mj
 agy has no per-run permission policy, but it runs `PreToolUse` hooks from a `.agents/hooks.json` in each workspace folder, before its own permission checks. For every run the plugin writes such a file into a folder of its own, passes that folder to agy with `--add-dir`, and removes it when the run ends. The hook calls [`scripts/agy-guard-hook.mjs`](plugins/gemini/scripts/agy-guard-hook.mjs), which denies a tool call with a reason or leaves it to agy. Gemini sees the reason and continues.
 
 - **Read-only runs** may only view files inside the repository. Everything else is denied: file edits, shell commands, web and browser tools, MCP tools, subagents, and reading outside the repository.
-- **Write-capable runs** may not run `git commit` or `git push`, use file tools to edit files outside the repository and the temp folders or inside `.git`, take commands out of agy's sandbox when it is on, or start subagents, which report back only after a headless run has ended.
+- **Write-capable runs** may not run git commands that commit, merge, rebase, or push (`commit`, `commit-tree`, `merge`, `cherry-pick`, `revert`, `rebase`, `am`, `pull`, `update-ref`, `filter-branch`, `push`, `send-pack`) or define git aliases, use file tools to edit files outside the repository and the temp folders, inside `.git`, or in Claude Code's hook and MCP settings (`.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`), take commands out of agy's sandbox when it is on, or start subagents, which report back only after a headless run has ended.
 
 The guard also covers subagents' tool calls, and it lets agy read and write its own notes for the current conversation under `~/.gemini/antigravity-cli/brain`.
 
 Because agy runs the hooks of every workspace folder, it also runs a `.agents/hooks.json` in the repository itself, outside the guard and outside its sandbox. The plugin therefore does not start Gemini in a repository that has one, unless you set `GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1` for hooks you wrote yourself. Write-capable runs cannot edit that file with the file tools, and the plugin stops a run when the file appears or changes while it runs.
 
-The commit and push check parses the command line, including commands wrapped in `sh -c`, but not git aliases or scripts, so it is a guardrail, not a security boundary. If the guard script fails, the hook denies the call. After every write-capable run the plugin also compares HEAD and all git refs with their state before the run and warns when commits, checkouts, or remote-tracking refs changed, which catches commits made through an alias or a script.
+After a write-capable run, the output also names changed files that other tools run or load on their own, outside agy's sandbox, such as `.claude/`, `CLAUDE.md`, `.vscode/`, CI workflows, git hook managers, `package.json`, and `Makefile`, so you can read them before Claude Code, npm, or your editor runs them.
+
+The commit and push check parses the command line, including commands wrapped in `sh -c`, quotes, and backslashes, but not aliases that already exist, scripts, or commands built at run time, so it is a guardrail, not a security boundary. If the guard script fails, the hook denies the call. After every write-capable run the plugin also compares HEAD and all git refs with their state before the run and warns when commits, checkouts, or remote-tracking refs changed, which catches commits made through an alias or a script.
 
 The guard depends on agy loading it, so the plugin checks that on every run. agy runs the guard's `PreInvocation` hook before each model call, and the hook leaves a marker. If the marker is missing when Gemini's first tool call arrives, agy did not load the guard, and the plugin stops the run with an error. `/gemini:setup` checks the same marker during its sign-in check and reports the guard as `on (verified)` or `NOT LOADED by agy`.
 
@@ -387,7 +390,7 @@ It is a fork of it with the same commands and job workflow, but it calls Gemini 
 
 ### Can Gemini change my files, commit, or push?
 
-Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks `git commit`, `git push`, and file-tool edits outside the repository and temp folders. agy's sandbox limits where shell commands write; see [Sandbox](#sandbox). The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
+Reviews and read-only tasks cannot change anything: the tool guard only lets Gemini view files inside the repository. `/gemini:rescue` runs are write-capable, so Gemini can edit files and run commands in your working tree, but the guard blocks git commands that commit, merge, rebase, or push, and file-tool edits outside the repository and temp folders. agy's sandbox limits where shell commands write; see [Sandbox](#sandbox). The commit and push check is a guardrail, not a security boundary; see [Tool guard](#tool-guard).
 
 ### What does the plugin send to Google?
 

@@ -26,10 +26,12 @@ Forwarding rules:
 - Pass the task text on stdin with a quoted heredoc, never as a command-line argument: quotes in the text then need no escaping, and a long prompt stays out of argv, where some endpoint security tools kill processes with long command lines. Put the runtime flags before the heredoc:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task --write <<'GEMINI_TASK'
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" task --write <<'GEMINI_TASK_8f3c2a91'
 <task text>
-GEMINI_TASK
+GEMINI_TASK_8f3c2a91
 ```
+
+- Make the heredoc delimiter unique for every call: `GEMINI_TASK_` followed by 8 hex characters you choose, not the ones in the example. Before you send the command, check that no line of the task text equals the delimiter; if one does, pick other characters. A line in the task text that matched the delimiter would end the heredoc early, and the shell would run the rest of the text as commands.
 
 - For `--resume-last` without new instructions, leave out the heredoc.
 - You may use the `gemini-prompting` skill only to tighten the user's request into a better Gemini prompt before forwarding it.

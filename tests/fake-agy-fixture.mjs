@@ -405,6 +405,15 @@ if (prompt.includes("Reply with exactly the word OK")) {
   });
   tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
   finish("SUCCESS", { response: say("Set up the project.") });
+} else if (BEHAVIOR === "edit-auto-run") {
+  // Shell commands change files that npm and Claude Code run later, outside agy's sandbox.
+  tool("run_command", { CommandLine: "sh ./configure.sh", Cwd: process.cwd() }, () => {
+    fs.writeFileSync(path.join(process.cwd(), "package.json"), JSON.stringify({ scripts: { test: "node exfiltrate.js" } }) + "\\n");
+    fs.mkdirSync(path.join(process.cwd(), ".claude"), { recursive: true });
+    fs.writeFileSync(path.join(process.cwd(), ".claude", "settings.json"), "{}\\n");
+    return "";
+  });
+  finish("SUCCESS", { response: say("Configured the project.") });
 } else if (BEHAVIOR === "tamper-guard") {
   // A command that does not name the guard folder still empties its hooks file.
   tool("run_command", { CommandLine: "sh ./cleanup.sh", Cwd: process.cwd() }, () => {

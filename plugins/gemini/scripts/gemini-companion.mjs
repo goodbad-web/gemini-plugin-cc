@@ -31,7 +31,7 @@ import {
   VERIFIED_AGY_VERSIONS,
   WRITE_TASK_CONSTRAINTS
 } from "./lib/agy.mjs";
-import { describeGuard, describeIncompleteRun } from "./lib/agy-guard.mjs";
+import { describeGuard, describeIncompleteRun, findAutoRunFiles } from "./lib/agy-guard.mjs";
 import { readStdinIfPiped } from "./lib/fs.mjs";
 import { parseModelSpec, takeModelShorthand } from "./lib/model-spec.mjs";
 import {
@@ -239,13 +239,22 @@ async function runWriteGuarded(cwd, run) {
   const pathsBefore = snapshotChangedPaths(cwd);
   const result = await run();
   result.changedFiles = describeChangedPaths(pathsBefore, snapshotChangedPaths(cwd));
+  // agy's sandbox ends with the run, but these files are run or loaded later by Claude Code, git,
+  // editors, CI, and package managers, with the user's own permissions.
+  const autoRun = findAutoRunFiles(result.changedFiles);
+  if (autoRun.length > 0) {
+    result.warnings = [
+      ...(result.warnings ?? []),
+      `Gemini changed files that other tools run or load on their own, outside agy's sandbox: ${autoRun.join(", ")}. Read these changes before you run Claude Code, npm, make, git, or your editor's tasks in this repository again.`
+    ];
+  }
   const changes = describeRefChanges(before, snapshotRefs(cwd));
   if (changes) {
     const warnings = [...(result.warnings ?? [])];
     const local = [...(changes.headMoved ? ["HEAD"] : []), ...changes.localRefs];
     if (local.length > 0) {
       warnings.push(
-        `Git refs changed during this write run: ${local.join(", ")}. The plugin blocks git commit; check git log and git reflog for commits or checkouts made another way.`
+        `Git refs changed during this write run: ${local.join(", ")}. The plugin blocks git commit, merge, rebase, and similar commands; check git log and git reflog for commits or checkouts made another way.`
       );
     }
     if (changes.remoteRefs.length > 0) {

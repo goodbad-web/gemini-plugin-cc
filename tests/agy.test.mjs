@@ -32,6 +32,10 @@ import {
 import { buildEnv, FAKE_MODELS, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
+// A Claude Code session with this plugin installed exports its data dir into every Bash call, and
+// the guard folder would then go there.
+delete process.env.GEMINI_COMPANION_PLUGIN_DATA;
+
 function setupFake(behavior = "ok") {
   const binDir = makeTempDir();
   installFakeAgy(binDir, behavior);

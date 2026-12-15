@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.4.0
 
 - Runs refuse to start in a repository that has its own `.agents/hooks.json`. agy runs the commands in that file during every run in the repository, outside the tool guard and outside its sandbox, so reviewing a branch that adds one could run its commands on your machine. Set `GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1` to run with hooks you wrote yourself. Write runs cannot edit the file with the file tools, and a run stops with an error when the file appears or changes while it runs, for example through a shell command.
 - The guard folder no longer goes into the temp folder, which sandboxed shell commands can write to. It goes into the repository's `.git` folder, the main repository's git folder for a linked worktree, or the plugin's data folder, and only falls back to the temp folder when none of them is outside the sandbox's reach. File-tool edits of any guard folder, and commands that name one, are blocked. A run stops with an error when its guard's hooks file changes while it runs.

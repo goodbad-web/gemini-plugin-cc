@@ -149,6 +149,9 @@ function pushJobDetails(lines, job, options = {}) {
   if (job.logFile && options.showLog) {
     lines.push(`  Log: ${job.logFile}`);
   }
+  if ((job.status === "queued" || job.status === "running") && options.showResultHint) {
+    lines.push(`  Wait for the result: /gemini:result ${job.id} --wait`);
+  }
   if ((job.status === "queued" || job.status === "running") && options.showCancelHint) {
     lines.push(`  Cancel: /gemini:cancel ${job.id}`);
   }
@@ -282,7 +285,7 @@ export function renderSetupReport(report) {
   const lines = [
     "# Gemini Setup",
     "",
-    `Status: ${report.ready ? "ready" : "needs attention"}`,
+    `Status: ${report.ready ? "ready" : report.agy.available && report.auth.verified === false ? "settings saved; sign-in not checked" : "needs attention"}`,
     "",
     "Checks:",
     `- node: ${report.node.detail}`,

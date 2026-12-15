@@ -7,10 +7,10 @@ allowed-tools: Bash(node:*)
 Run:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" setup --json $ARGUMENTS
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" setup --json --skip-check-on-change $ARGUMENTS
 ```
 
-Setup sends one tiny read-only prompt through `agy` to verify that Gemini answers, so it can take a few seconds.
+Without options, setup sends one tiny read-only prompt through `agy` to verify that Gemini answers, so it can take a few seconds. When the call changes a setting, it skips that prompt and reports the sign-in as not checked; that is not a problem to fix.
 
 Output rules:
 - Present the final setup output to the user.

@@ -2,7 +2,7 @@
 description: Run a Gemini review that challenges the implementation approach and design choices
 argument-hint: '[<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--model <agy-model|pro|flash|neon|hydrogen>] [--effort <low|medium|high|xhigh|max>] [focus ...]'
 disable-model-invocation: true
-allowed-tools: Read, Glob, Grep, Bash(node:*), Bash(git:*), AskUserQuestion
+allowed-tools: Bash(node:*)
 ---
 
 Run an adversarial Gemini review through the shared plugin runtime.
@@ -20,20 +20,9 @@ Core constraint:
 - Keep the framing focused on whether the current approach is the right one, what assumptions it depends on, and where the design could fail under real-world conditions.
 
 Execution mode rules:
-- If the raw arguments include `--wait`, do not ask. Run in the foreground.
-- If the raw arguments include `--background`, do not ask. Run in a Claude background task.
-- Otherwise, estimate the review size before asking:
-  - For working-tree review, start with `git status --short --untracked-files=all`.
-  - For working-tree review, also inspect both `git diff --shortstat --cached` and `git diff --shortstat`.
-  - For base-branch review, use `git diff --shortstat <base>...HEAD`.
-  - Treat untracked files or directories as reviewable work for auto or working-tree review even when `git diff --shortstat` is empty.
-  - Only conclude there is nothing to review when the relevant scope is actually empty.
-  - Recommend waiting only when the scoped review is clearly tiny, roughly 1-2 files total and no sign of a broader directory-sized change.
-  - In every other case, including unclear size, recommend background.
-  - When in doubt, run the review instead of declaring that there is nothing to review.
-- Then use `AskUserQuestion` exactly once with two options, putting the recommended option first and suffixing its label with `(Recommended)`:
-  - `Wait for results`
-  - `Run in background`
+- If the raw arguments include `--wait`, run in the foreground.
+- Otherwise, run in a Claude background task. This is the default, and `--background` asks for it explicitly.
+- Do not ask the user which mode to use, and do not inspect the diff size first.
 
 Argument handling:
 - Preserve the user's arguments exactly.
@@ -70,5 +59,5 @@ Bash({
 
 Job lifecycle rules (apply to both flows):
 - The review runs in a detached worker process, and the command only follows it. A killed or timed-out `Bash` call does not lose the review.
-- If the command output says the job is still running (the command stops following after 9 minutes), present that notice verbatim. It names the job id; the user continues with `/gemini:status <job-id> --wait` and reads the review with `/gemini:result <job-id>`.
+- If the command output says the job is still running (the command stops following after 9 minutes), present that notice verbatim. It names the job id; the user waits for the review and reads it with `/gemini:result <job-id> --wait`.
 - If the `Bash` call itself times out or is killed, do not run the review again. Tell the user it is probably still running and that `/gemini:status` shows it.

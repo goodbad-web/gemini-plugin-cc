@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, flagValue, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { resolveStateDir, upsertJob, writeJobFile } from "../plugins/gemini/scripts/lib/state.mjs";
+import { resolveStateDir, updateState, upsertJob, writeJobFile } from "../plugins/gemini/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "gemini");
@@ -201,13 +201,32 @@ test("setup toggles the review gate and the sandbox per repository", () => {
   const repo = makeRepo();
   const { binDir, env } = setupFake();
 
-  const enabled = companion(["setup", "--enable-review-gate", "--disable-sandbox", "--json"], { cwd: repo, env });
+  const enabled = companion(["setup", "--skip-check-on-change", "--enable-review-gate", "--disable-sandbox", "--json"], { cwd: repo, env });
   assert.equal(enabled.status, 0, enabled.stderr);
   const payload = JSON.parse(enabled.stdout);
   assert.equal(payload.reviewGateEnabled, true);
   assert.equal(payload.sandbox.enabled, false);
   assert.ok(payload.actionsTaken.some((action) => /Enabled the stop-time review gate/.test(action)));
   assert.ok(payload.actionsTaken.some((action) => /Disabled the Gemini sandbox/.test(action)));
+  // Changing settings sends Gemini no prompt: the sign-in check is skipped and not reported as a problem.
+  assert.equal(headlessInvocations(binDir).length, 0);
+  assert.equal(payload.auth.verified, false);
+  assert.equal(payload.ready, false);
+  assert.ok(!payload.nextSteps.some((step) => /\/login/.test(step)), payload.nextSteps.join("\n"));
+  const text = companion(["setup", "--skip-check-on-change", "--enable-review-gate"], { cwd: repo, env }).stdout;
+  assert.match(text, /Status: settings saved; sign-in not checked/);
+  assert.match(text, /- auth: not checked, because this call only changed settings/);
+  assert.equal(headlessInvocations(binDir).length, 0);
+
+  // Without settings to change, --skip-check-on-change still checks the sign-in.
+  const checked = JSON.parse(companion(["setup", "--skip-check-on-change", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(checked.auth.verified, true);
+  assert.equal(checked.ready, true);
+  assert.equal(headlessInvocations(binDir).length, 1);
+  // Without the option, a call that changes a setting checks it too, so scripts see the same `ready`.
+  const scripted = JSON.parse(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(scripted.ready, true);
+  assert.equal(headlessInvocations(binDir).length, 2);
 
   assert.equal(companion(["task", "--write", "fix it"], { cwd: repo, env }).status, 0);
   assert.equal(lastInvocation(binDir).args.includes("--sandbox"), false);
@@ -396,7 +415,22 @@ test("review rejects focus text and unsupported scopes", () => {
   const focus = companion(["review", "--scope working-tree focus on auth"], { cwd: repo, env });
   assert.notEqual(focus.status, 0);
   assert.match(focus.stderr, /does not take custom focus text/);
-  assert.match(focus.stderr, /\/gemini:adversarial-review focus on auth/);
+  assert.match(focus.stderr, /`\/gemini:adversarial-review --scope working-tree focus on auth`/);
+
+  // The retry command keeps the model, the target, and --wait, quoted where needed.
+  const flagged = companion(["review", "neon:high --base main --wait check the retry loop"], { cwd: repo, env });
+  assert.notEqual(flagged.status, 0);
+  assert.match(flagged.stderr, /`\/gemini:adversarial-review neon:high --base main --wait check the retry loop`/);
+  const spaced = companion(["review", "--model", "my model", "focus"], { cwd: repo, env });
+  assert.match(spaced.stderr, /`\/gemini:adversarial-review --model "my model" focus`/);
+  // The slash command's splitter takes no escapes inside quotes, so a double quote gets single quotes.
+  const quoted = companion(["review", "--base", 'odd"ref', "focus"], { cwd: repo, env });
+  assert.match(quoted.stderr, /`\/gemini:adversarial-review --base 'odd"ref' focus`/);
+  // An empty value and focus words that look like flags stay what they were.
+  const empty = companion(["review", '--model "" --wait focus on x'], { cwd: repo, env });
+  assert.match(empty.stderr, /`\/gemini:adversarial-review --model "" --wait focus on x`/);
+  const flaggy = companion(["review", '"--wait now" check'], { cwd: repo, env });
+  assert.match(flaggy.stderr, /`\/gemini:adversarial-review -- "--wait now" check`/);
 
   run("git", ["add", "README.md"], { cwd: repo });
   const staged = companion(["adversarial-review", "--scope", "staged"], { cwd: repo, env });
@@ -812,8 +846,145 @@ test("result names a job that is still running instead of saying it does not exi
 
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, new RegExp(`Job ${launched.jobId} is still running`));
+  assert.match(result.stderr, new RegExp(`/gemini:result ${launched.jobId} --wait`));
   assert.doesNotMatch(result.stderr, /No job found/);
   assert.equal(companion(["cancel", launched.jobId], { cwd: repo, env }).status, 0);
+});
+
+test("result --wait waits for a running job and prints its result", () => {
+  const repo = makeRepo();
+  const { env } = setupFake("delayed");
+
+  const started = JSON.parse(companion(["task", "--wait-budget-ms", "200", "--json", "investigate slowly"], { cwd: repo, env }).stdout);
+  assert.equal(started.stillRunning, true);
+
+  const result = companion(["result", started.jobId, "--wait"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Handled the requested task\./);
+});
+
+test("result --wait without a job id waits for the session's only running job", () => {
+  const repo = makeRepo();
+  const { env } = setupFake("delayed");
+
+  const started = JSON.parse(companion(["task", "--wait-budget-ms", "200", "--json", "investigate slowly"], { cwd: repo, env }).stdout);
+  assert.equal(started.stillRunning, true);
+
+  const result = companion(["result", "--wait", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.job.id, started.jobId);
+  assert.equal(payload.job.status, "completed");
+});
+
+test("result --wait hands the job id back again when its wait budget runs out", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("slow-task");
+
+  const launched = JSON.parse(companion(["task", "--background", "--json", "slow"], { cwd: repo, env }).stdout);
+  await waitFor(() => JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+
+  const single = companion(["status", launched.jobId], { cwd: repo, env });
+  assert.match(single.stdout, new RegExp(`Wait for the result: /gemini:result ${launched.jobId} --wait`));
+
+  const text = companion(["result", launched.jobId, "--wait", "--wait-budget-ms", "300"], { cwd: repo, env });
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, new RegExp(`${launched.jobId} is still running`));
+  assert.match(text.stdout, new RegExp(`/gemini:result ${launched.jobId} --wait`));
+
+  const json = JSON.parse(companion(["result", "--wait", "--wait-budget-ms", "300", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(json.jobId, launched.jobId);
+  assert.equal(json.stillRunning, true);
+
+  assert.equal(companion(["cancel", launched.jobId], { cwd: repo, env }).status, 0);
+});
+
+test("result --wait without a job id refuses to guess between running jobs", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("slow-task");
+
+  const first = JSON.parse(companion(["task", "--background", "--json", "slow one"], { cwd: repo, env }).stdout);
+  const second = JSON.parse(companion(["task", "--background", "--json", "slow two"], { cwd: repo, env }).stdout);
+  await waitFor(() => JSON.parse(companion(["status", second.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+
+  const result = companion(["result", "--wait", "--wait-budget-ms", "300"], { cwd: repo, env });
+
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /Multiple Gemini jobs are active/);
+  assert.match(result.stderr, new RegExp(first.jobId));
+  assert.match(result.stderr, new RegExp(second.jobId));
+  assert.equal(companion(["cancel", first.jobId], { cwd: repo, env }).status, 0);
+  assert.equal(companion(["cancel", second.jobId], { cwd: repo, env }).status, 0);
+});
+
+test("status --wait without a job id waits for the session's only running job", () => {
+  const repo = makeRepo();
+  const { env } = setupFake("delayed");
+
+  const started = JSON.parse(companion(["task", "--wait-budget-ms", "200", "--json", "investigate slowly"], { cwd: repo, env }).stdout);
+  assert.equal(started.stillRunning, true);
+
+  const waited = JSON.parse(companion(["status", "--wait", "--timeout-ms", "20000", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(waited.job.id, started.jobId);
+  assert.equal(waited.job.status, "completed");
+
+  // With nothing running there is nothing to wait for: the overview comes back at once.
+  const overview = JSON.parse(companion(["status", "--wait", "--json"], { cwd: repo, env }).stdout);
+  assert.deepEqual(overview.running, []);
+  assert.equal(overview.latestFinished.id, started.jobId);
+});
+
+test("cancel without a job id lists the running jobs when there are several", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("slow-task");
+
+  const first = JSON.parse(companion(["task", "--background", "--json", "slow one"], { cwd: repo, env }).stdout);
+  const second = JSON.parse(companion(["task", "--background", "--json", "slow two"], { cwd: repo, env }).stdout);
+  await waitFor(() => JSON.parse(companion(["status", second.jobId, "--json"], { cwd: repo, env }).stdout).job.geminiPid);
+
+  const cancel = companion(["cancel"], { cwd: repo, env });
+  assert.notEqual(cancel.status, 0);
+  assert.match(cancel.stderr, /Multiple Gemini jobs are active/);
+  assert.match(cancel.stderr, new RegExp(first.jobId));
+  assert.match(cancel.stderr, new RegExp(second.jobId));
+  assert.match(cancel.stderr, /\/gemini:cancel/);
+
+  const status = companion(["status", "--wait"], { cwd: repo, env });
+  assert.notEqual(status.status, 0);
+  assert.match(status.stderr, /Pass a job id to \/gemini:status --wait/);
+
+  assert.equal(companion(["cancel", first.jobId], { cwd: repo, env }).status, 0);
+  assert.equal(companion(["cancel", second.jobId], { cwd: repo, env }).status, 0);
+});
+
+test("result --wait says so when the job's record is removed while it waits", async () => {
+  const repo = makeRepo();
+  const { env } = setupFake();
+  // A running job whose process is this test, so it stays running until its record goes, as when
+  // SessionEnd stops a job and drops its record.
+  upsertJob(repo, { id: "task-removed", status: "running", phase: "running", jobClass: "task", kind: "task", pid: process.pid });
+
+  const waiter = spawn(process.execPath, [SCRIPT, "result", "task-removed", "--wait", "--wait-budget-ms", "60000"], {
+    cwd: repo,
+    env,
+    stdio: ["ignore", "ignore", "pipe"]
+  });
+  let stderr = "";
+  waiter.stderr.on("data", (chunk) => {
+    stderr += chunk;
+  });
+  const exited = new Promise((resolve) => waiter.on("exit", resolve));
+
+  await new Promise((resolve) => setTimeout(resolve, 1500));
+  updateState(repo, (state) => {
+    state.jobs = state.jobs.filter((job) => job.id !== "task-removed");
+  });
+
+  const code = await exited;
+  assert.notEqual(code, 0);
+  assert.match(stderr, /Gemini job task-removed was stopped and removed before it finished/);
 });
 
 test("a foreground task that outlives its wait budget hands back a job id that status and result resolve", async () => {
@@ -828,8 +999,8 @@ test("a foreground task that outlives its wait budget hands back a job id that s
   assert.match(payload.jobId, /^task-/);
   const text = companion(["task", "--wait-budget-ms", "200", "investigate slowly again"], { cwd: repo, env });
   assert.match(text.stdout, /is still running: this command stopped following it after .* minute\(s\)/);
-  assert.match(text.stdout, /\/gemini:status task-\S+ --wait/);
-  assert.match(text.stdout, /\/gemini:result task-\S+/);
+  assert.match(text.stdout, /\/gemini:result task-\S+ --wait/);
+  assert.match(text.stdout, /\/gemini:cancel task-\S+/);
 
   const waited = companion(["status", payload.jobId, "--wait", "--timeout-ms", "20000", "--json"], { cwd: repo, env });
   assert.equal(JSON.parse(waited.stdout).job.status, "completed");

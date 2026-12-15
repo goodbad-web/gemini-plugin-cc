@@ -303,7 +303,7 @@ export function resolveResultJob(cwd, reference) {
     // "No job found".
     const job = matchJobReference(jobs, reference);
     if (job.status === "queued" || job.status === "running") {
-      throw new Error(`Job ${job.id} is still ${job.status}. Check /gemini:status ${job.id} and try again once it finishes.`);
+      throw new Error(`Job ${job.id} is still ${job.status}. Wait for it and read the result with /gemini:result ${job.id} --wait.`);
     }
     return { workspaceRoot, job };
   }
@@ -320,7 +320,7 @@ export function resolveResultJob(cwd, reference) {
 
   const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
   if (active) {
-    throw new Error(`Job ${active.id} is still ${active.status}. Check /gemini:status and try again once it finishes.`);
+    throw new Error(`Job ${active.id} is still ${active.status}. Wait for it and read the result with /gemini:result ${active.id} --wait.`);
   }
 
   if (reference) {
@@ -328,6 +328,45 @@ export function resolveResultJob(cwd, reference) {
   }
 
   throw new Error("No finished Gemini jobs found for this repository yet.");
+}
+
+function describeJobChoices(jobs) {
+  return jobs.map((job) => (job.summary ? `${job.id} (${job.summary})` : job.id)).join(", ");
+}
+
+/**
+ * Returns the session's only running job, or null when none runs. Several running jobs are an
+ * error that lists them, so the user can pick one without running /gemini:status first.
+ * @param {string} command the slash command that needs a job id, for the error
+ */
+export function resolveOnlyActiveJob(cwd, command, options = {}) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
+  const activeJobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options)).filter(
+    (job) => job.status === "queued" || job.status === "running"
+  );
+  if (activeJobs.length > 1) {
+    throw new Error(`Multiple Gemini jobs are active: ${describeJobChoices(activeJobs)}. Pass a job id to ${command}.`);
+  }
+  return { workspaceRoot, job: activeJobs[0] ?? null };
+}
+
+/**
+ * Picks the job that `result --wait` waits for: the named job whatever its status, else the
+ * session's only running job, else the session's latest finished job.
+ */
+export function resolveWaitableResultJob(cwd, reference) {
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  reconcileStaleJobs(workspaceRoot);
+  if (reference) {
+    return { workspaceRoot, job: matchJobReference(sortJobsNewestFirst(listJobs(workspaceRoot)), reference) };
+  }
+
+  const active = resolveOnlyActiveJob(cwd, "/gemini:result --wait");
+  if (active.job) {
+    return active;
+  }
+  return resolveResultJob(cwd, "");
 }
 
 export function resolveCancelableJob(cwd, reference, options = {}) {
@@ -350,7 +389,9 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
     return { workspaceRoot, job: sessionScopedActiveJobs[0] };
   }
   if (sessionScopedActiveJobs.length > 1) {
-    throw new Error("Multiple Gemini jobs are active. Pass a job id to /gemini:cancel.");
+    throw new Error(
+      `Multiple Gemini jobs are active: ${describeJobChoices(sessionScopedActiveJobs)}. Pass a job id to /gemini:cancel.`
+    );
   }
 
   if (getCurrentSessionId(options)) {

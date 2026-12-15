@@ -60,7 +60,7 @@ Why use it:
 
 The Quick start covers the usual install. To work from a local clone instead, pass its path: `/plugin marketplace add /path/to/gemini-plugin-cc`.
 
-`/gemini:setup` checks Node.js, the agy version and the flags the plugin needs, and whether Gemini answers, by sending one tiny read-only prompt.
+`/gemini:setup` checks Node.js, the agy version and the flags the plugin needs, and whether Gemini answers, by sending one tiny read-only prompt. A call that only changes a setting, such as `/gemini:setup --enable-web`, skips that prompt and shows the sign-in as not checked.
 
 If agy is installed but not signed in, open a terminal, run `agy`, type `/login`, finish the sign-in in the browser, and quit with Ctrl+C twice. Signing in needs an interactive terminal, so do it outside Claude Code. If Antigravity rejects the account or its location, sign in with another account or from a location where Antigravity is available.
 
@@ -72,7 +72,7 @@ After install, you should see:
 One simple first run is:
 
 ```bash
-/gemini:review --background
+/gemini:review
 /gemini:status
 /gemini:result
 ```
@@ -88,18 +88,18 @@ Use it when you want:
 - a review of your current uncommitted changes
 - a review of your branch compared to a base branch like `main`
 
-Use `--base <ref>` for branch review, and start with `<model>:<effort>`, such as `neon:high`, to [pick a model and effort](#choosing-a-model). It also supports `--wait` and `--background`. It is not steerable and does not take custom focus text. Use [`/gemini:adversarial-review`](#geminiadversarial-review) when you want to challenge a specific decision or risk area.
+Use `--base <ref>` for branch review, and start with `<model>:<effort>`, such as `neon:high`, to [pick a model and effort](#choosing-a-model). The review runs in the background without asking, and Claude shows it when it finishes; `--wait` runs it in the foreground instead. It is not steerable and does not take custom focus text: a review with focus text stops and prints the matching [`/gemini:adversarial-review`](#geminiadversarial-review) command, including your model, target, and `--wait`, ready to run. Use that command when you want to challenge a specific decision or risk area.
 
 Examples:
 
 ```bash
 /gemini:review
 /gemini:review --base main
-/gemini:review --background
+/gemini:review --wait
 /gemini:review flash:high
 ```
 
-This command is read-only. When run in the background you can use [`/gemini:status`](#geministatus) to check on the progress and [`/gemini:cancel`](#geminicancel) to cancel it.
+This command is read-only. While it runs you can use [`/gemini:status`](#geministatus) to check on the progress and [`/gemini:cancel`](#geminicancel) to cancel it.
 
 ### `/gemini:adversarial-review`
 
@@ -107,14 +107,14 @@ Runs a **steerable** review that questions the chosen implementation and design.
 
 It can be used to pressure-test assumptions, tradeoffs, failure modes, and whether a different approach would have been safer or simpler.
 
-It uses the same review target selection as `/gemini:review`, including `--base <ref>` for branch review. It also supports `--wait`, `--background`, and a [model choice](#choosing-a-model). Unlike `/gemini:review`, it takes extra focus text after the flags.
+It uses the same review target selection as `/gemini:review`, including `--base <ref>` for branch review. Like `/gemini:review`, it runs in the background unless you pass `--wait`, and it takes a [model choice](#choosing-a-model). Unlike `/gemini:review`, it takes extra focus text after the flags.
 
 Examples:
 
 ```bash
 /gemini:adversarial-review
 /gemini:adversarial-review --base main challenge whether this was the right caching and retry design
-/gemini:adversarial-review --background look for race conditions and question the chosen approach
+/gemini:adversarial-review look for race conditions and question the chosen approach
 ```
 
 This command is read-only. It does not fix code.
@@ -134,7 +134,7 @@ Rescue runs are write-capable by default. Gemini edits files in your working tre
 
 Claude Code can also hand work to the `gemini:gemini-rescue` subagent on its own, for a second opinion when it is stuck. Such delegation runs read-only: Gemini only gets write access when you asked for changes, for example through `/gemini:rescue`.
 
-It supports `--background`, `--wait`, `--resume`, `--fresh`, and a [model choice](#choosing-a-model). If you omit `--resume` and `--fresh`, the plugin can offer to continue the latest rescue conversation for this repository.
+It supports `--background`, `--wait`, `--resume`, `--fresh`, and a [model choice](#choosing-a-model). If you omit `--resume` and `--fresh`, the plugin decides without asking: it continues this session's latest rescue conversation when your request reads as a follow-up, such as "continue" or "apply the top fix", and starts a new conversation otherwise.
 
 Examples:
 
@@ -156,22 +156,25 @@ Ask Gemini to redesign the database connection to be more resilient.
 
 - Without a [model choice](#choosing-a-model) or a saved default, agy uses its own default model. `--model pro` picks Gemini 4 Neon, then Carbon or Argon, then the newest older Pro model that `agy models` lists for your account; `--model flash` picks Gemini 4 Hydrogen, then the newest older Flash model. `--model neon`, `hydrogen`, `carbon`, and `argon` pick that Gemini 4 model. Any other name goes to agy unchanged. Your account may not offer every model.
 - `--effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`, but each model supports only some of them: Gemini 4 Neon goes up to `xhigh`, Gemini 3.8 Flash accepts `low`, `medium`, and `high`, and the Claude models agy offers accept no `--effort` at all. When `agy models` lists the efforts of the model you picked, the plugin uses the nearest one it offers, at or below the one you asked for, and says so in the output. A model name that already ends in an effort, such as `gemini-3.8-flash-low`, cannot be combined with `--effort`.
-- Follow-up rescue requests can continue the latest Gemini conversation in the repository.
+- A follow-up rescue request, or `--resume`, continues this session's latest rescue conversation in the repository.
 
 ### `/gemini:status`
 
 Shows running and recent Gemini jobs for the current repository. A job whose process died without finishing, for example after a restart, is marked as failed instead of staying "running".
+
+`--wait` waits for a job to finish, for up to 4 minutes, and then shows it. Without a job id it waits for the only job running in the session; when several run, it lists them so you can pick one.
 
 Examples:
 
 ```bash
 /gemini:status
 /gemini:status task-abc123
+/gemini:status --wait
 ```
 
 ### `/gemini:result`
 
-Shows the final stored Gemini output for a finished job, with the agy conversation ID and an `agy --conversation <id>` command. Run that command from the repository root to continue the conversation directly in agy. For a job that is still running it says so; `/gemini:status <id> --wait` waits for it.
+Shows the final stored Gemini output for a finished job, with the agy conversation ID and an `agy --conversation <id>` command. Run that command from the repository root to continue the conversation directly in agy. For a job that is still running it says so; `/gemini:result <id> --wait` waits for the job, for up to 9 minutes, and then shows its result. Without an id, `--wait` waits for the only job running in the session, lists the running jobs when several run, and shows the latest finished job when none runs.
 
 Review and task output ends with the tool calls the plugin's guard blocked, if any, and the run's token usage, for example `Usage: 45,251 tokens (43,680 input, 1,571 output)`. agy counts usage against your account's quota per model.
 
@@ -182,11 +185,12 @@ Examples:
 ```bash
 /gemini:result
 /gemini:result task-abc123
+/gemini:result task-abc123 --wait
 ```
 
 ### `/gemini:cancel`
 
-Cancels an active Gemini job and stops its agy process group. This includes a job that a foreground command handed back after its wait ran out (see [Long runs](#long-runs)).
+Cancels an active Gemini job and stops its agy process group. This includes a job that a foreground command handed back after its wait ran out (see [Long runs](#long-runs)). Without a job id it cancels the session's only running job; when several run, it lists their ids and summaries instead of guessing.
 
 Examples:
 
@@ -273,7 +277,7 @@ To use something else for one run, put it first:
 ### Start Something Long-Running
 
 ```bash
-/gemini:adversarial-review --background
+/gemini:adversarial-review
 /gemini:rescue --background investigate the flaky test
 ```
 
@@ -435,8 +439,7 @@ Every review and task runs in a detached worker process; the command you started
 
 ```text
 Gemini Task task-abc123 is still running: this command stopped following it after 9 minute(s), and Gemini keeps working in the background.
-- Wait for it: /gemini:status task-abc123 --wait
-- Read the result when it finishes: /gemini:result task-abc123
+- Wait for it and read the result: /gemini:result task-abc123 --wait
 - Stop it: /gemini:cancel task-abc123
 ```
 
@@ -460,7 +463,7 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `agy did not load the plugin's tool guard` | The installed agy no longer loads the guard. Update the plugin, and report your agy version if that does not help. |
 | `shell command(s) failed with "Operation not permitted"` | agy's sandbox blocked the command. It protects `.git` and most places outside the repository, and on agy 1.3 the repository too. Run `/gemini:setup --disable-sandbox` if Gemini's commands need that access. |
 | `Gemini did not return valid structured JSON` | The review model answered in prose. Rerun the review, or pick another model with `--model`. |
-| `... is still running: this command stopped following it` | The run took longer than the command waits. Use the `/gemini:status <id> --wait` and `/gemini:result <id>` commands the message lists; see [Long runs](#long-runs). |
+| `... is still running: this command stopped following it` | The run took longer than the command waits. Use the `/gemini:result <id> --wait` command the message lists; see [Long runs](#long-runs). |
 
 ## Versioning
 

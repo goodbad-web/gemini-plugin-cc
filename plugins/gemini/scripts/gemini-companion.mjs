@@ -67,7 +67,9 @@ import {
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
+  resolveOnlyActiveJob,
   resolveResultJob,
+  resolveWaitableResultJob,
   sortJobsNewestFirst
 } from "./lib/job-control.mjs";
 import {
@@ -102,12 +104,13 @@ const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude t
 const DEFAULT_WAIT_BUDGET_MS = 9 * 60 * 1000;
 const WAIT_BUDGET_ENV = "GEMINI_COMPANION_WAIT_BUDGET_MS";
 const FOLLOW_POLL_INTERVAL_MS = 250;
+const RESULT_WAIT_POLL_INTERVAL_MS = 1000;
 const FOLLOWER_WATCHDOG_INTERVAL_MS = 1000;
 const LOG_LINE_PATTERN = /^\[\d{4}-\d{2}-\d{2}T[^\]]*Z\] (.*)$/;
 
 const USAGE = {
   setup:
-    "node scripts/gemini-companion.mjs setup [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--default-model <model|model:effort|:effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
+    "node scripts/gemini-companion.mjs setup [--skip-check-on-change] [--enable-review-gate|--disable-review-gate] [--review-gate-model <model|default>] [--review-gate-effort <effort|default>] [--default-model <model|model:effort|:effort|default>] [--enable-sandbox|--disable-sandbox] [--enable-web|--disable-web] [--json]",
   review:
     "node scripts/gemini-companion.mjs review [<model>:<effort>|:<effort>] [--wait|--background] [--base <ref>] [--scope <auto|working-tree|branch>] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>]",
   "adversarial-review":
@@ -115,7 +118,7 @@ const USAGE = {
   task:
     "node scripts/gemini-companion.mjs task [<model>:<effort>|:<effort>] [--background] [--write] [--resume-last|--resume|--fresh] [--model <model|pro|flash>] [--effort <low|medium|high|xhigh|max>] [--wait-budget-ms <ms>] [prompt]",
   status: "node scripts/gemini-companion.mjs status [job-id] [--all] [--wait] [--timeout-ms <ms>] [--json]",
-  result: "node scripts/gemini-companion.mjs result [job-id] [--json]",
+  result: "node scripts/gemini-companion.mjs result [job-id] [--wait] [--wait-budget-ms <ms>] [--json]",
   cancel: "node scripts/gemini-companion.mjs cancel [job-id] [--json]",
   "task-resume-candidate": "node scripts/gemini-companion.mjs task-resume-candidate [--json]"
 };
@@ -351,14 +354,22 @@ function firstMeaningfulLine(text, fallback) {
   return line ?? fallback;
 }
 
-async function buildSetupReport(cwd, actionsTaken = []) {
+/**
+ * @param {{ verify?: boolean }} [options] `verify: false` skips the sign-in check, which sends
+ * Gemini a prompt; setup skips it when a call only changes settings.
+ */
+async function buildSetupReport(cwd, actionsTaken = [], options = {}) {
+  const verify = options.verify !== false;
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   const nodeStatus = binaryAvailable("node", ["--version"], { cwd });
   const agyStatus = getAgyAvailability(cwd, { refresh: true });
   const config = getConfig(workspaceRoot);
   const sandbox = describeSandbox(config);
   const web = describeWeb(config);
-  const authStatus = await getAgyAuthStatus(cwd);
+  const authStatus = await getAgyAuthStatus(cwd, { verify });
+  if (!verify && authStatus.available) {
+    authStatus.detail = "not checked, because this call only changed settings; run `/gemini:setup` without options to check it";
+  }
   // The sign-in check is a guarded run, so it also shows whether agy loaded the tool guard.
   const guard = { ...describeGuard(), loaded: authStatus.guardLoaded ?? null };
 
@@ -386,7 +397,8 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   }
 
   let listedModels = [];
-  if (agyStatus.available && authStatus.loggedIn) {
+  // Listing models sends no prompt, so it also runs when the sign-in check was skipped.
+  if (agyStatus.available && (authStatus.loggedIn || authStatus.verified === false)) {
     try {
       listedModels = listAgyModels(cwd);
     } catch {
@@ -411,7 +423,7 @@ async function buildSetupReport(cwd, actionsTaken = []) {
   const nextSteps = [];
   if (!agyStatus.available) {
     nextSteps.push(agyStatus.tooOld ? "Update the Antigravity CLI with `agy update`." : AGY_INSTALL_HINT);
-  } else if (!authStatus.loggedIn) {
+  } else if (!authStatus.loggedIn && authStatus.verified !== false) {
     nextSteps.push(authStatus.hint ?? AGY_LOGIN_HINT);
   }
   if (!config.stopReviewGate) {
@@ -453,7 +465,7 @@ function isListedModel(model, listedModels) {
 async function handleSetup(argv) {
   const { options } = parseCommandInput(argv, {
     valueOptions: ["cwd", "default-model", "review-gate-model", "review-gate-effort"],
-    booleanOptions: ["json", "enable-review-gate", "disable-review-gate", "enable-sandbox", "disable-sandbox", "enable-web", "disable-web"]
+    booleanOptions: ["json", "skip-check-on-change", "enable-review-gate", "disable-review-gate", "enable-sandbox", "disable-sandbox", "enable-web", "disable-web"]
   });
 
   if (options["enable-review-gate"] && options["disable-review-gate"]) {
@@ -524,7 +536,10 @@ async function handleSetup(argv) {
     actionsTaken.push(`Turned off web, browser, and MCP tools for write runs in ${workspaceRoot}.`);
   }
 
-  const finalReport = await buildSetupReport(cwd, actionsTaken);
+  // `/gemini:setup` passes --skip-check-on-change. Without it the check always runs, so `ready` in
+  // the --json output keeps its meaning for scripts.
+  const verify = !(options["skip-check-on-change"] && actionsTaken.length > 0);
+  const finalReport = await buildSetupReport(cwd, actionsTaken, { verify });
   outputResult(options.json ? finalReport : renderSetupReport(finalReport), options.json);
 }
 
@@ -539,10 +554,55 @@ function buildReviewPrompt(templateName, context, focusText) {
   });
 }
 
-function validateNativeReviewRequest(target, focusText) {
+/**
+ * Quotes a value so the slash command's argument splitter (`splitRawArgumentString`) reads it back
+ * unchanged. Quotes there take no escapes, so a value with both quote characters gets backslashes.
+ */
+function quoteCommandArgument(value) {
+  if (value === "") {
+    return '""';
+  }
+  if (!/[\s'"\\]/.test(value)) {
+    return value;
+  }
+  if (!value.includes('"')) {
+    return `"${value}"`;
+  }
+  if (!value.includes("'")) {
+    return `'${value}'`;
+  }
+  return value.replace(/['"\\ \t]/g, "\\$&");
+}
+
+/**
+ * The `/gemini:adversarial-review` command that repeats a `/gemini:review` with focus text, with
+ * the model, target, and `--wait` the user gave, so it can be run as it stands.
+ */
+function buildAdversarialRetryCommand(options, shorthand, focusTokens) {
+  const parts = ["/gemini:adversarial-review"];
+  if (shorthand) {
+    parts.push(shorthand);
+  }
+  for (const key of ["base", "scope", "model", "effort"]) {
+    if (options[key] != null) {
+      parts.push(`--${key}`, quoteCommandArgument(String(options[key])));
+    }
+  }
+  if (options.wait) {
+    parts.push("--wait");
+  }
+  // Quote each focus word as the user grouped it; `--` keeps a word such as "--wait now" text.
+  if (focusTokens.some((token) => token.startsWith("-"))) {
+    parts.push("--");
+  }
+  parts.push(...focusTokens.map(quoteCommandArgument));
+  return parts.join(" ");
+}
+
+function validateNativeReviewRequest(target, focusText, retryCommand = `/gemini:adversarial-review ${focusText.trim()}`) {
   if (focusText.trim()) {
     throw new Error(
-      `\`/gemini:review\` runs the standard review and does not take custom focus text. Retry with \`/gemini:adversarial-review ${focusText.trim()}\` for focused review instructions.`
+      `\`/gemini:review\` runs the standard review and does not take custom focus text. Retry with \`${retryCommand}\` for focused review instructions.`
     );
   }
   if (target.mode !== "working-tree" && target.mode !== "branch") {
@@ -607,7 +667,7 @@ function resolveLatestTrackedTaskSession(cwd, options = {}) {
   const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
   const activeTask = visibleJobs.find((job) => job.jobClass === "task" && isActiveJobStatus(job.status));
   if (activeTask) {
-    throw new Error(`Task ${activeTask.id} is still running. Use /gemini:status before continuing it.`);
+    throw new Error(`Task ${activeTask.id} is still running. Wait for it with /gemini:result ${activeTask.id} --wait before continuing it.`);
   }
   return findLatestResumableTaskJob(visibleJobs);
 }
@@ -1016,8 +1076,7 @@ function renderStillRunning(payload) {
   const minutes = Math.round(payload.waitBudgetMs / 6000) / 10;
   return [
     `${payload.title} ${payload.jobId} is still running: this command stopped following it after ${minutes} minute(s), and Gemini keeps working in the background.`,
-    `- Wait for it: /gemini:status ${payload.jobId} --wait`,
-    `- Read the result when it finishes: /gemini:result ${payload.jobId}`,
+    `- Wait for it and read the result: /gemini:result ${payload.jobId} --wait`,
     `- Stop it: /gemini:cancel ${payload.jobId}`,
     ""
   ].join("\n");
@@ -1126,7 +1185,11 @@ async function handleReviewCommand(argv, config) {
     scope: options.scope
   });
 
-  config.validateRequest?.(target, focusText);
+  config.validateRequest?.(
+    target,
+    focusText,
+    buildAdversarialRetryCommand(options, spec ? parsed.positionals[0] : null, positionals)
+  );
   const { model, effort, notes } = resolveModelChoice(cwd, options, spec);
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
@@ -1323,7 +1386,12 @@ async function handleStatus(argv) {
   });
 
   const cwd = resolveCommandCwd(options);
-  const reference = positionals[0] ?? "";
+  let reference = positionals[0] ?? "";
+  if (!reference && options.wait) {
+    // Without an id, wait for the session's only running job; with none running there is
+    // nothing to wait for, so show the overview.
+    reference = resolveOnlyActiveJob(cwd, "/gemini:status --wait", { env: process.env }).job?.id ?? "";
+  }
   if (reference) {
     const snapshot = options.wait
       ? await waitForSingleJobSnapshot(cwd, reference, {
@@ -1335,22 +1403,60 @@ async function handleStatus(argv) {
     return;
   }
 
-  if (options.wait) {
-    throw new Error("`status --wait` requires a job id.");
-  }
-
   const report = buildStatusSnapshot(cwd, { all: options.all });
   outputResult(renderStatusPayload(report, options.json), options.json);
 }
 
-function handleResult(argv) {
+/**
+ * Waits up to the wait budget for the job `result --wait` picked to finish. Returns the job as it
+ * stands then, which is still active when the budget ran out.
+ */
+async function waitForResultJob(cwd, reference, waitBudgetMs) {
+  const { workspaceRoot, job } = resolveWaitableResultJob(cwd, reference);
+  const deadline = Date.now() + waitBudgetMs;
+  let current = job;
+  while (isActiveJobStatus(current.status) && Date.now() < deadline) {
+    await sleep(Math.min(RESULT_WAIT_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
+    try {
+      // Reconciles stale jobs, so a worker that died is reported as failed instead of waited on.
+      current = buildSingleJobSnapshot(cwd, job.id).job;
+    } catch (error) {
+      if (!listJobs(workspaceRoot).some((entry) => entry.id === job.id)) {
+        // SessionEnd removes the records of the jobs it stops.
+        throw new Error(`Gemini job ${job.id} was stopped and removed before it finished, for example because its Claude session ended.`);
+      }
+      throw error;
+    }
+  }
+  return current;
+}
+
+async function handleResult(argv) {
   const { options, positionals } = parseCommandInput(argv, {
-    valueOptions: ["cwd"],
-    booleanOptions: ["json"]
+    valueOptions: ["cwd", "wait-budget-ms"],
+    booleanOptions: ["json", "wait"]
   });
 
   const cwd = resolveCommandCwd(options);
-  const reference = positionals[0] ?? "";
+  let reference = positionals[0] ?? "";
+  if (options.wait) {
+    const waitBudgetMs = resolveWaitBudgetMs(options["wait-budget-ms"]);
+    const waited = await waitForResultJob(cwd, reference, waitBudgetMs);
+    if (isActiveJobStatus(waited.status)) {
+      const payload = {
+        jobId: waited.id,
+        status: waited.status,
+        stillRunning: true,
+        title: waited.title,
+        summary: waited.summary,
+        waitBudgetMs,
+        logFile: waited.logFile
+      };
+      outputCommandResult(payload, renderStillRunning(payload), options.json);
+      return;
+    }
+    reference = waited.id;
+  }
   const { workspaceRoot, job } = resolveResultJob(cwd, reference);
   const storedJob = readStoredJob(workspaceRoot, job.id);
   const payload = {
@@ -1496,7 +1602,7 @@ async function main() {
       await handleStatus(argv);
       break;
     case "result":
-      handleResult(argv);
+      await handleResult(argv);
       break;
     case "task-resume-candidate":
       handleTaskResumeCandidate(argv);

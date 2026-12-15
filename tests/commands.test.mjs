@@ -18,9 +18,13 @@ function listFiles(directory) {
   });
 }
 
-test("review command uses AskUserQuestion and background Bash while staying review-only", () => {
+test("review command runs in the background by default without asking, while staying review-only", () => {
   const source = read("commands/review.md");
-  assert.match(source, /AskUserQuestion/);
+  assert.doesNotMatch(source, /AskUserQuestion/);
+  assert.match(source, /allowed-tools:\s*Bash\(node:\*\)\n/);
+  assert.match(source, /If the raw arguments include `--wait`, run the review in the foreground/);
+  assert.match(source, /Otherwise, run the review in a Claude background task\. This is the default/);
+  assert.match(source, /Do not ask the user which mode to use/);
   assert.match(source, /\bBash\(/);
   assert.match(source, /Do not fix issues/i);
   assert.match(source, /review-only/i);
@@ -39,21 +43,19 @@ test("review command uses AskUserQuestion and background Bash while staying revi
   assert.match(source, /run_in_background: true,\s*timeout: 600000/);
   assert.match(source, /If the command output says the job is still running/i);
   assert.match(source, /Return the command stdout verbatim, exactly as-is/i);
-  assert.match(source, /git status --short --untracked-files=all/);
-  assert.match(source, /git diff --shortstat/);
-  assert.match(source, /Treat untracked files or directories as reviewable work/i);
-  assert.match(source, /Recommend waiting only when the review is clearly tiny, roughly 1-2 files total/i);
-  assert.match(source, /In every other case, including unclear size, recommend background/i);
+  assert.match(source, /\/gemini:result <job-id> --wait/);
   assert.match(source, /The companion script parses `--wait` and `--background`/i);
   assert.match(source, /Claude Code's `Bash\(..., run_in_background: true\)` is what actually detaches the run/i);
-  assert.match(source, /When in doubt, run the review/i);
-  assert.match(source, /\(Recommended\)/);
   assert.match(source, /does not support staged-only review, unstaged-only review, or extra focus text/i);
 });
 
-test("adversarial review command uses AskUserQuestion and background Bash while staying review-only", () => {
+test("adversarial review command runs in the background by default without asking, while staying review-only", () => {
   const source = read("commands/adversarial-review.md");
-  assert.match(source, /AskUserQuestion/);
+  assert.doesNotMatch(source, /AskUserQuestion/);
+  assert.match(source, /allowed-tools:\s*Bash\(node:\*\)\n/);
+  assert.match(source, /If the raw arguments include `--wait`, run in the foreground/);
+  assert.match(source, /Otherwise, run in a Claude background task\. This is the default/);
+  assert.match(source, /Do not ask the user which mode to use/);
   assert.match(source, /\bBash\(/);
   assert.match(source, /Do not fix issues/i);
   assert.match(source, /review-only/i);
@@ -68,7 +70,7 @@ test("adversarial review command uses AskUserQuestion and background Bash while 
   assert.doesNotMatch(source, /BashOutput/);
   assert.match(source, /passing `timeout: 600000` on the `Bash` call/);
   assert.match(source, /run_in_background: true,\s*timeout: 600000/);
-  assert.match(source, /Recommend waiting only when the scoped review is clearly tiny, roughly 1-2 files total/i);
+  assert.match(source, /\/gemini:result <job-id> --wait/);
   assert.match(source, /uses the same review target selection as `\/gemini:review`/i);
   assert.match(source, /supports working-tree review, branch review, and `--base <ref>`/i);
   assert.match(source, /does not support `--scope staged` or `--scope unstaged`/i);
@@ -95,7 +97,8 @@ test("rescue command absorbs continue semantics and routes through the Gemini su
   const runtimeSkill = read("skills/gemini-runtime/SKILL.md");
 
   assert.match(rescue, /The final user-visible response must be Gemini's output verbatim/i);
-  assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*AskUserQuestion,\s*Agent/);
+  assert.match(rescue, /allowed-tools:\s*Bash\(node:\*\),\s*Agent/);
+  assert.doesNotMatch(rescue, /AskUserQuestion/);
   assert.match(rescue, /subagent_type: "gemini:gemini-rescue"/);
   assert.match(rescue, /do not call `Skill\(gemini:gemini-rescue\)`/i);
   assert.doesNotMatch(rescue, /^context:\s*fork\b/m);
@@ -104,14 +107,15 @@ test("rescue command absorbs continue semantics and routes through the Gemini su
   assert.match(rescue, /--model <agy-model\|pro\|flash\|neon\|hydrogen>/);
   assert.match(rescue, /--effort <low\|medium\|high\|xhigh\|max>/);
   assert.match(rescue, /task-resume-candidate --json/);
-  assert.match(rescue, /Continue current Gemini session/);
-  assert.match(rescue, /Start a new Gemini session/);
+  assert.match(rescue, /Do not ask the user whether to continue or start over/);
+  assert.match(rescue, /reports `available: true` and the user is clearly giving a follow-up instruction .* add `--resume`/);
+  assert.match(rescue, /In every other case, add `--fresh`/);
   assert.match(rescue, /run the `gemini:gemini-rescue` subagent in the background/i);
   assert.match(rescue, /default to foreground/i);
   assert.match(rescue, /Do not forward them to `task`/i);
   assert.match(rescue, /Leave `--effort` unset unless the user explicitly asks/i);
-  assert.match(rescue, /If the request includes `--resume`, do not ask whether to continue/i);
-  assert.match(rescue, /If the request includes `--fresh`, do not ask whether to continue/i);
+  assert.match(rescue, /If the request includes `--resume`, the user already chose to continue/i);
+  assert.match(rescue, /If the request includes `--fresh`, the user already chose a new session/i);
   assert.match(rescue, /thin forwarder only/i);
   assert.match(rescue, /Return the Gemini companion stdout verbatim to the user/i);
   assert.match(rescue, /Leave `--resume` and `--fresh` in the forwarded request/i);
@@ -163,6 +167,9 @@ test("result and cancel commands are deterministic runtime entrypoints", () => {
 
   assert.match(result, /disable-model-invocation:\s*true/);
   assert.match(result, /gemini-companion\.mjs" result "\$ARGUMENTS"/);
+  // `--wait` can follow a job for 9 minutes, so the command runs through Bash with a long timeout.
+  assert.match(result, /argument-hint: '\[job-id\] \[--wait\]'/);
+  assert.match(result, /passing `timeout: 600000` on the `Bash` call/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
   assert.match(cancel, /gemini-companion\.mjs" cancel "\$ARGUMENTS"/);
   assert.match(status, /gemini-companion\.mjs" status "\$ARGUMENTS"/);
@@ -206,7 +213,7 @@ test("setup command points to the Gemini app's agy and keeps sign-in in the user
   assert.match(setup, /`agy install`/);
   assert.match(setup, /GEMINI_COMPANION_AGY_PATH/);
   assert.match(setup, /types `\/login`/);
-  assert.match(setup, /gemini-companion\.mjs" setup --json \$ARGUMENTS/);
+  assert.match(setup, /gemini-companion\.mjs" setup --json --skip-check-on-change \$ARGUMENTS/);
   assert.match(setup, /Do not try to complete the login yourself/);
   assert.match(readme, /\/gemini:setup --enable-review-gate/);
   assert.match(readme, /\/gemini:setup --disable-sandbox/);

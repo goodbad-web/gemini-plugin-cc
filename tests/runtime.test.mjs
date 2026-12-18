@@ -408,6 +408,88 @@ test("review never shows a failed run's interim JSON as its verdict", () => {
   assert.equal(json.result, null);
 });
 
+for (const [behavior, kind, message] of [
+  ["api-error", "quota", /Gemini hit a usage limit: 429 RESOURCE_EXHAUSTED/],
+  ["auth-failure", "authentication", /agy is not signed in or its sign-in expired/],
+  ["partial-json-error", "capacity", /The model is temporarily unavailable: 503 UNAVAILABLE/],
+  ["guard-crash", "incomplete", /tool guard failed on 1 tool call\./]
+]) {
+  test(`review --json names why the review cannot be relied on (${behavior})`, { skip: behavior === "guard-crash" && !GUARDED }, () => {
+    const repo = makeDirtyRepo();
+    const { env } = setupFake(behavior);
+
+    const result = companion(["review", "--json"], { cwd: repo, env });
+
+    assert.equal(result.status, 1, result.stderr);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.failure.kind, kind);
+    assert.match(payload.failure.message, message);
+    // /gemini:result --json reads the same stored payload.
+    assert.deepEqual(JSON.parse(companion(["result", "--json"], { cwd: repo, env }).stdout).storedJob.result.failure, payload.failure);
+  });
+}
+
+test("review --json has no failure for a complete review", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake();
+
+  const result = companion(["review", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(JSON.parse(result.stdout).failure, null);
+});
+
+for (const args of [["review", "--json"], ["review", "neon:high", "--json"]]) {
+  test(`review --json prints a failure when agy is missing (${args.join(" ")})`, () => {
+    const repo = makeDirtyRepo();
+    const binDir = makeTempDir();
+    const env = buildEnv(binDir, { GEMINI_COMPANION_AGY_PATH: path.join(binDir, "missing-agy") });
+
+    const result = companion(args, { cwd: repo, env });
+
+    assert.equal(result.status, 1);
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.failure.kind, "agy-unavailable");
+    assert.match(payload.failure.message, /The Antigravity CLI \(agy\) is not available/);
+    assert.match(result.stderr, /The Antigravity CLI \(agy\) is not available/);
+  });
+}
+
+test("review --json prints a failure when agy lists no models for a model shortcut", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("no-models");
+
+  const result = companion(["review", "neon:high", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 1);
+  assert.equal(JSON.parse(result.stdout).failure.kind, "models-unavailable");
+});
+
+test("review --json keeps argument errors on stderr", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake();
+
+  const result = companion(["review", "neon:high", "--model", "flash", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, "");
+  assert.match(result.stderr, /Choose one model/);
+});
+
+test("review --json of a review that outlives its wait has no failure and says it is still running", () => {
+  const repo = makeDirtyRepo();
+  const { env } = setupFake("delayed");
+
+  const result = companion(["review", "--wait-budget-ms", "200", "--json"], { cwd: repo, env });
+
+  assert.equal(result.status, 0, result.stderr);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.stillRunning, true);
+  assert.equal(payload.failure, undefined);
+  const finished = JSON.parse(companion(["result", payload.jobId, "--wait", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(finished.storedJob.result.failure, null);
+});
+
 test("review rejects focus text and unsupported scopes", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake();

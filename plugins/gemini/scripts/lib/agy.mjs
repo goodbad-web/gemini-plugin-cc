@@ -273,7 +273,7 @@ export function agyUnavailableMessage(availability) {
 export function ensureAgyAvailable(cwd, options = {}) {
   const availability = getAgyAvailability(cwd, options);
   if (!availability.available) {
-    throw new Error(agyUnavailableMessage(availability));
+    throw Object.assign(new Error(agyUnavailableMessage(availability)), { failureKind: "agy-unavailable" });
   }
   return availability;
 }
@@ -482,7 +482,9 @@ export function resolveModelAlias(model, models) {
       return baseModelName(match.slug);
     }
   }
-  throw new Error(`No agy model matches "${requested}". Run \`agy models\` to list the models your account can use.`);
+  throw Object.assign(new Error(`No agy model matches "${requested}". Run \`agy models\` to list the models your account can use.`), {
+    failureKind: "model"
+  });
 }
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];

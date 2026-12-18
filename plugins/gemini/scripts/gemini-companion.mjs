@@ -177,12 +177,17 @@ function resolveModelChoice(cwd, options, shorthand) {
   if (model && isModelShortcut(model)) {
     const available = listAgyModels(cwd);
     if (available.length === 0) {
-      throw new Error(`agy did not list any models, so "${model}" could not be matched to one. Run \`/gemini:setup\` to check the sign-in and the connection.`);
+      throw Object.assign(
+        new Error(`agy did not list any models, so "${model}" could not be matched to one. Run \`/gemini:setup\` to check the sign-in and the connection.`),
+        { failureKind: "models-unavailable" }
+      );
     }
     try {
       model = resolveModelAlias(model, available);
     } catch (error) {
-      throw usesDefault ? new Error(`${error.message} It is the saved default; change it with \`/gemini:setup --default-model <model|default>\`.`) : error;
+      throw usesDefault
+        ? Object.assign(new Error(`${error.message} It is the saved default; change it with \`/gemini:setup --default-model <model|default>\`.`), { failureKind: "model" })
+        : error;
     }
   }
   return { model, ...fitRequestedEffort(cwd, model, effort) };
@@ -676,6 +681,25 @@ function reviewFailureMessage(result) {
   return result.error?.message || String(result.stderr ?? "").trim() || `Gemini exited with status ${result.status}.`;
 }
 
+/**
+ * Says why a review cannot be relied on, in a form scripts can branch on: `kind` names the cause
+ * (`quota`, `capacity`, `authentication`, `timeout`, ..., or `incomplete` when the plugin blocked
+ * Gemini by mistake) and `message` explains it. `null` for a complete review, whatever its verdict.
+ *
+ * @param {{ status: number, error?: { kind?: string, message?: string } | null, stderr?: string }} result
+ * @param {string | null} incomplete
+ * @returns {{ kind: string, message: string } | null}
+ */
+function describeReviewFailure(result, incomplete) {
+  if (result.status !== 0) {
+    return { kind: result.error?.kind ?? "unknown", message: reviewFailureMessage(result) };
+  }
+  if (incomplete) {
+    return { kind: "incomplete", message: incomplete };
+  }
+  return null;
+}
+
 async function executeReviewRun(request) {
   ensureAgyAvailable(request.cwd);
   ensureGitRepository(request.cwd);
@@ -712,6 +736,7 @@ async function executeReviewRun(request) {
   const payload = {
     review: reviewName,
     target,
+    failure: describeReviewFailure(result, incomplete),
     incomplete,
     threadId: result.sessionId,
     sandboxed: result.sandboxed,
@@ -1139,7 +1164,10 @@ async function runDetachedAndFollow(cwd, job, request, options = {}) {
 
 function finishFollowedJob(stored, options = {}) {
   if (stored.status === "cancelled") {
-    throw new Error(`Gemini job ${stored.id} was cancelled.${stored.errorMessage && stored.errorMessage !== "Cancelled by user." ? ` ${stored.errorMessage}` : ""}`);
+    throw Object.assign(
+      new Error(`Gemini job ${stored.id} was cancelled.${stored.errorMessage && stored.errorMessage !== "Cancelled by user." ? ` ${stored.errorMessage}` : ""}`),
+      { failureKind: "cancelled" }
+    );
   }
   if (stored.rendered == null && stored.result == null) {
     // The run failed before Gemini answered, for example an unknown model or no conversation to
@@ -1190,7 +1218,20 @@ async function handleReviewCommand(argv, config) {
     focusText,
     buildAdversarialRetryCommand(options, spec ? parsed.positionals[0] : null, positionals)
   );
-  const { model, effort, notes } = resolveModelChoice(cwd, options, spec);
+  const waitBudgetMs = resolveWaitBudgetMs(options["wait-budget-ms"]);
+  let modelChoice;
+  try {
+    modelChoice = resolveModelChoice(cwd, options, spec);
+  } catch (error) {
+    // A model shortcut asks agy for its models, which fails like a run does when agy is missing or
+    // signed out. Argument errors, such as two models, stay plain errors.
+    if (!options.json || failureKindOf(error) == null) {
+      throw error;
+    }
+    outputReviewError(error);
+    return;
+  }
+  const { model, effort, notes } = modelChoice;
   const metadata = buildReviewJobMetadata(config.reviewName, target);
   const job = createCompanionJob({
     prefix: "review",
@@ -1200,23 +1241,53 @@ async function handleReviewCommand(argv, config) {
     jobClass: "review",
     summary: metadata.summary
   });
-  ensureAgyAvailable(cwd);
-  await runForegroundJob(
-    cwd,
-    job,
-    {
+  try {
+    ensureAgyAvailable(cwd);
+    await runForegroundJob(
       cwd,
-      base: options.base ?? null,
-      scope: options.scope ?? null,
-      model,
-      effort,
-      notes,
-      focusText,
-      reviewName: config.reviewName
-    },
-    executeReviewRun,
-    { json: options.json, inProcess: options["in-process"], waitBudgetMs: resolveWaitBudgetMs(options["wait-budget-ms"]) }
-  );
+      job,
+      {
+        cwd,
+        base: options.base ?? null,
+        scope: options.scope ?? null,
+        model,
+        effort,
+        notes,
+        focusText,
+        reviewName: config.reviewName
+      },
+      executeReviewRun,
+      { json: options.json, inProcess: options["in-process"], waitBudgetMs }
+    );
+  } catch (error) {
+    if (!options.json) {
+      throw error;
+    }
+    outputReviewError(error);
+  }
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string | null}
+ */
+function failureKindOf(error) {
+  return error instanceof Error && "failureKind" in error && typeof error.failureKind === "string" ? error.failureKind : null;
+}
+
+/**
+ * With `--json`, a review that could not run still prints JSON with a `failure`, so a script reads
+ * one shape for every outcome: agy missing, a cancelled job, or a worker that failed before Gemini
+ * answered.
+ *
+ * @param {unknown} error
+ */
+function outputReviewError(error) {
+  const message = error instanceof Error ? error.message : String(error);
+  const kind = failureKindOf(error) ?? "error";
+  outputResult({ failure: { kind, message } }, true);
+  process.stderr.write(`${message}\n`);
+  process.exitCode = 1;
 }
 
 async function handleReview(argv) {

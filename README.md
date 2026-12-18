@@ -180,6 +180,8 @@ Review and task output ends with the tool calls the plugin's guard blocked, if a
 
 If the guard itself failed, for example because it crashed or agy renamed a tool, the verdict reads `incomplete`, the review exits with 1, and its job is marked failed. Do not read such a review as an approval. Tasks print a warning before their answer instead. With `--json`, check the `incomplete` field: it holds the reason, or `null`, while `result.verdict` keeps Gemini's own answer.
 
+Scripts that run `review --json` or `adversarial-review --json` can branch on the `failure` field. It is `null` when the review completed, whatever its verdict. Otherwise it holds `kind` and `message`, and the command exits with 1. `kind` names the cause: `quota` (usage limit or billing), `capacity` (model overloaded), `authentication` (sign-in missing or expired), `timeout`, `model`, `incomplete` (the guard failed, as above), `agy-unavailable` (agy missing or too old), `models-unavailable` (agy listed no models for a shortcut such as `neon`), `cancelled`, `error` (the run failed before Gemini answered, for example in a repository with its own `.agents/hooks.json`), or another value for rarer errors. When the run could not start, the output is only `{ "failure": { ... } }`. Argument errors, such as two models, still go only to stderr. A review that outlives the command's wait prints `stillRunning: true` and a `jobId` instead, with no `failure`: read it with `result <job-id> --wait --json`, whose `storedJob.result` is the review payload. A review whose answer was not valid JSON has no `failure` either, but `result` is `null` and `parseError` says why.
+
 Examples:
 
 ```bash

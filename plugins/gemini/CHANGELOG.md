@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `review --json` and `adversarial-review --json` have a `failure` field: `null` for a complete review, otherwise `kind` (`quota`, `capacity`, `authentication`, `incomplete`, `agy-unavailable`, `models-unavailable`, `cancelled`, `error`, ...) and `message`, so a script can tell a used-up quota from an outage or a broken run and fall back to another reviewer. A review that could not start, for example because agy is missing, now prints `{ "failure": ... }` on stdout with `--json` instead of only an error on stderr, also when a model shortcut such as `neon:high` could not be matched because agy is missing or lists no models. Argument errors stay on stderr.
+
 ## 1.4.0
 
 - Runs refuse to start in a repository that has its own `.agents/hooks.json`. agy runs the commands in that file during every run in the repository, outside the tool guard and outside its sandbox, so reviewing a branch that adds one could run its commands on your machine. Set `GEMINI_COMPANION_ALLOW_WORKSPACE_HOOKS=1` to run with hooks you wrote yourself. Write runs cannot edit the file with the file tools, and a run stops with an error when the file appears or changes while it runs, for example through a shell command.

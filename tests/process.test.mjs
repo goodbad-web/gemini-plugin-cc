@@ -96,3 +96,18 @@ test("runCommand never reports a command that could not start as a success", () 
   assert.ok(result.error);
   assert.notEqual(result.status, 0);
 });
+
+test("terminateProcessTree treats taskkill exit 128 as already stopped whatever its language", () => {
+  const outcome = terminateProcessTree(1234, {
+    platform: "win32",
+    runCommandImpl(command, args) {
+      return { command, args, status: 128, signal: null, stdout: "", stderr: "FEHLER: Prozess nicht gefunden.", error: null };
+    },
+    killImpl() {
+      throw new Error("kill fallback should not run");
+    }
+  });
+  assert.equal(outcome.attempted, true);
+  assert.equal(outcome.delivered, false);
+  assert.equal(outcome.method, "taskkill");
+});

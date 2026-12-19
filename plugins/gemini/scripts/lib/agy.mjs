@@ -68,7 +68,7 @@ export const DEFAULT_CONTINUE_PROMPT =
 export const VALID_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh", "max"]);
 // agy versions that passed `npm run test:live` with this plugin version. The plugin relies on
 // undocumented agy behavior (hook discovery, event shapes), so setup flags any other version.
-export const VERIFIED_AGY_VERSIONS = Object.freeze(["1.3.5", "1.5.30"]);
+export const VERIFIED_AGY_VERSIONS = Object.freeze(["1.3.5", "1.5.30", "1.6.1"]);
 export const WRITE_TASK_CONSTRAINTS = [
   "<operating_constraints>",
   "Claude Code started this task and reviews your changes afterwards.",

@@ -145,7 +145,7 @@ test("setup warns about agy versions the plugin has not verified", () => {
   const payload = JSON.parse(companion(["setup", "--json"], { cwd: ROOT, env }).stdout);
 
   assert.equal(payload.ready, true);
-  assert.ok(payload.warnings.some((warning) => /agy 1\.4\.0 has not been verified with this plugin version \(verified: 1\.3\.5, 1\.5\.30\)/.test(warning)));
+  assert.ok(payload.warnings.some((warning) => /agy 1\.4\.0 has not been verified with this plugin version \(verified: 1\.3\.5, 1\.5\.30, 1\.6\.1\)/.test(warning)));
 });
 
 test("setup explains how to get agy when it is missing", () => {

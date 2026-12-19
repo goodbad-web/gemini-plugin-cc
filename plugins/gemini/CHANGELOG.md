@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 1.4.1
 
 - `review --json` and `adversarial-review --json` have a `failure` field: `null` for a complete review, otherwise `kind` (`quota`, `capacity`, `authentication`, `incomplete`, `agy-unavailable`, `models-unavailable`, `cancelled`, `error`, ...) and `message`, so a script can tell a used-up quota from an outage or a broken run and fall back to another reviewer. A review that could not start, for example because agy is missing, now prints `{ "failure": ... }` on stdout with `--json` instead of only an error on stderr, also when a model shortcut such as `neon:high` could not be matched because agy is missing or lists no models. Argument errors stay on stderr.
+- Verified with agy 1.6.1 on macOS: the live contract suite passes, so `/gemini:setup` no longer warns that the version is untested.
 
 ## 1.4.0
 

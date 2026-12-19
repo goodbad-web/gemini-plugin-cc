@@ -20,13 +20,18 @@ const OMITTED_FILE_LIST_MAX_BYTES = 16 * 1024;
 // Print non-ASCII paths as they are, so Gemini can open them; git would show "caf\303\251.js".
 const GIT_CONFIG_ARGS = ["-c", "core.quotePath=false"];
 
+// Status, file lists, logs and stats of a large tree can outgrow spawnSync's documented 1 MiB
+// default. Set the limit here rather than rely on runCommand passing `maxBuffer: undefined`, which
+// Node happens to treat as unlimited.
+const GIT_MAX_BUFFER_BYTES = 256 * 1024 * 1024;
+
 // Git is directly executable on Windows. Repository-derived arguments must never pass through a shell.
 function git(cwd, args, options = {}) {
-  return runCommand("git", [...GIT_CONFIG_ARGS, ...args], { cwd, ...options, shell: false });
+  return runCommand("git", [...GIT_CONFIG_ARGS, ...args], { cwd, maxBuffer: GIT_MAX_BUFFER_BYTES, ...options, shell: false });
 }
 
 function gitChecked(cwd, args, options = {}) {
-  return runCommandChecked("git", [...GIT_CONFIG_ARGS, ...args], { cwd, ...options, shell: false });
+  return runCommandChecked("git", [...GIT_CONFIG_ARGS, ...args], { cwd, maxBuffer: GIT_MAX_BUFFER_BYTES, ...options, shell: false });
 }
 
 // NUL-separated output keeps file names raw; without -z git quotes names such as "caf\303\251.js".

@@ -293,6 +293,25 @@ test("collectReviewContext truncates branch diffs within the budget", () => {
   assert.ok(Buffer.byteLength(context.content, "utf8") < 4096);
 });
 
+test("collectReviewContext reads git output larger than spawnSync's default buffer", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'v1';\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  run("git", ["checkout", "-b", "feature/long-log"], { cwd });
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'v2';\n");
+  run("git", ["add", "app.js"], { cwd });
+  // A one-line subject over 1 MiB makes `git log --oneline` outgrow the 1 MiB default.
+  const messageFile = path.join(makeTempDir(), "message.txt");
+  fs.writeFileSync(messageFile, `LONG_SUBJECT_${"z".repeat(1024 * 1024 + 1024)}\n`);
+  run("git", ["commit", "-F", messageFile], { cwd });
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "main" }));
+
+  assert.match(context.content, /## Commit Log\n\n[0-9a-f]+ \([^)]*\) LONG_SUBJECT_z/);
+});
+
 test("collectReviewContext lists untracked files it could not inline once the budget is spent", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);

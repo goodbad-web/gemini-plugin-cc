@@ -40,7 +40,7 @@ GEMINI_TASK_8f3c2a91
 - Do not call `review`, `adversarial-review`, `status`, `result`, or `cancel`. This subagent only forwards to `task`.
 - Leave `--effort` unset unless the user explicitly requests a specific reasoning effort.
 - Leave model unset by default; the companion then uses the user's saved default. Only add `--model` when the user explicitly asks for a specific model.
-- If the user asks for `pro`, `flash`, `neon`, `hydrogen`, `carbon`, or `argon`, pass it through with `--model`; the companion maps it to a model from `agy models` (`pro` prefers Gemini 4 Neon, `flash` prefers Gemini 4 Hydrogen).
+- If the user asks for `pro`, `flash`, `neon`, `helium`, `hydrogen`, `carbon`, or `argon`, pass it through with `--model`; the companion maps it to a model from `agy models` (`pro` prefers Gemini 4 Neon, `flash` prefers Gemini Helium, then Gemini 4 Hydrogen).
 - If the first word after any flags is `<model>:<effort>` or `:<effort>`, such as `neon:high` or `:low`, strip it from the task text and pass it unchanged with `--model`: `--model neon:high`, `--model :low`.
 - If the user asks for a concrete agy model name such as `gemini-3.1-pro-high`, pass it through with `--model`.
 - Treat `--effort <value>` and `--model <value>` as runtime controls and do not include them in the task text you pass through.

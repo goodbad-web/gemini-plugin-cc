@@ -201,11 +201,22 @@ test("parseStructuredOutput prefers agy's structured output over the text", () =
 
 test("fitEffortToModel keeps listed efforts and steps down to the nearest one", () => {
   const models = parseModelList(
-    ["gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)", "gemini-4-neon-high\tGemini 4 Neon (High)", "gemini-4-neon-low\tGemini 4 Neon (Low)", "gemini-4-carbon-high\tGemini 4 Carbon (High)"].join("\n")
+    [
+      "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)",
+      "gemini-4-neon-high\tGemini 4 Neon (High)",
+      "gemini-4-neon-low\tGemini 4 Neon (Low)",
+      "gemini-helium-xhigh\tGemini Helium (XHigh)",
+      "gemini-helium-high\tGemini Helium (High)",
+      "gemini-helium-medium\tGemini Helium (Medium)",
+      "gemini-helium-low\tGemini Helium (Low)",
+      "gemini-4-carbon-high\tGemini 4 Carbon (High)"
+    ].join("\n")
   );
   assert.deepEqual(fitEffortToModel("gemini-4-neon", "high", models), { effort: "high", note: null });
   assert.equal(fitEffortToModel("gemini-4-neon", "max", models).effort, "xhigh");
   assert.equal(fitEffortToModel("gemini-4-neon", "medium", models).effort, "low");
+  assert.equal(fitEffortToModel("gemini-helium", "max", models).effort, "xhigh");
+  assert.deepEqual(fitEffortToModel("gemini-helium", "medium", models), { effort: "medium", note: null });
   assert.equal(fitEffortToModel("gemini-4-carbon", "low", models).effort, "high");
   assert.equal(fitEffortToModel("gemini-4-carbon-high", "xhigh", models).effort, "high");
   // Nothing listed for the model: pass the effort through and let agy decide.
@@ -310,6 +321,19 @@ test("model shortcuts resolve to the first matching agy model", () => {
   assert.equal(resolveModelAlias("pro", gemini4.filter((entry) => !entry.slug.includes("neon"))), "gemini-4-carbon");
   assert.equal(resolveModelAlias("pro", gemini4.filter((entry) => !entry.slug.startsWith("gemini-4"))), "gemini-3.1-pro");
   assert.throws(() => resolveModelAlias("argon", gemini4), /No agy model matches "argon"/);
+
+  const withHelium = parseModelList(
+    [
+      "gemini-4-hydrogen-high\tGemini Hydrogen (High)",
+      "gemini-helium-high\tGemini Helium (High)",
+      "gemini-helium-low\tGemini Helium (Low)",
+      "gemini-3.8-flash-high\tGemini 3.8 Flash (High)"
+    ].join("\n")
+  );
+  assert.equal(resolveModelAlias("flash", withHelium), "gemini-helium");
+  assert.equal(resolveModelAlias("helium", withHelium), "gemini-helium");
+  assert.equal(resolveModelAlias("Helium", withHelium), "gemini-helium");
+  assert.equal(resolveModelAlias("flash", withHelium.filter((entry) => !entry.slug.includes("helium"))), "gemini-4-hydrogen");
 });
 
 test("model shortcuts skip agy's Orchestrator entries", () => {
@@ -320,12 +344,15 @@ test("model shortcuts skip agy's Orchestrator entries", () => {
       "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)",
       "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
       "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+      "gemini-pro-orchestrator-helium\tOrchestrator (Helium)",
       "gemini-pro-orchestrator\tOrchestrator (Carbon)",
       "gemini-pro-orchestrator-argon\tOrchestrator (Argon)"
     ].join("\n")
   );
   const withoutNeon = models.filter((entry) => entry.slug !== "gemini-4-neon-high");
   assert.throws(() => resolveModelAlias("argon", models), /No agy model matches "argon"/);
+  assert.throws(() => resolveModelAlias("helium", models), /No agy model matches "helium"/);
+  assert.equal(resolveModelAlias("flash", models), "gemini-4-hydrogen");
   assert.throws(() => resolveModelAlias("neon", withoutNeon), /No agy model matches "neon"/);
   assert.equal(resolveModelAlias("pro", withoutNeon), "gemini-4-carbon");
   assert.throws(() => resolveModelAlias("pro", models.filter((entry) => entry.slug.includes("orchestrator"))), /No agy model matches "pro"/);

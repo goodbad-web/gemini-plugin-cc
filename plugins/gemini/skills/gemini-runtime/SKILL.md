@@ -32,7 +32,7 @@ Execution rules:
 - That prompt drafting is the only Claude-side work allowed. Do not inspect the repo, solve the task yourself, or add independent analysis outside the forwarded prompt text.
 - Leave `--effort` unset unless the user explicitly requests a specific effort.
 - Leave model unset by default; the companion then uses the user's saved default. Add `--model` only when the user explicitly asks for one.
-- `pro`, `flash`, `neon`, `hydrogen`, `carbon`, and `argon` are plugin shortcuts for a model in `agy models`: `pro` prefers Gemini 4 Neon and `flash` prefers Gemini 4 Hydrogen, falling back to older Pro and Flash models. Other names go to agy unchanged.
+- `pro`, `flash`, `neon`, `helium`, `hydrogen`, `carbon`, and `argon` are plugin shortcuts for a model in `agy models`: `pro` prefers Gemini 4 Neon and `flash` prefers Gemini Helium, then Gemini 4 Hydrogen, falling back to older Pro and Flash models. Other names go to agy unchanged.
 - Add `--write` only when the forwarded request contains `--write` or the user explicitly asked Gemini to change files. Delegation that Claude starts on its own initiative runs read-only.
 
 Command selection:

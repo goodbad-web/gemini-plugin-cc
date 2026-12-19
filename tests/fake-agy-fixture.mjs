@@ -4,6 +4,14 @@ import process from "node:process";
 
 import { writeExecutable } from "./helpers.mjs";
 
+// What agy 1.6 lists for an account with Gemini Helium and no Gemini 4 models.
+export const FAKE_HELIUM_MODELS = [
+  ["gemini-helium-high", "Gemini Helium (High)"],
+  ["gemini-helium-xhigh", "Gemini Helium (XHigh)"],
+  ["gemini-helium-medium", "Gemini Helium (Medium)"],
+  ["gemini-helium-low", "Gemini Helium (Low)"]
+];
+
 // What agy 1.5 lists for an account with Gemini 4, newest first, one line per effort.
 export const FAKE_GEMINI_4_MODELS = [
   ["gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"],
@@ -58,6 +66,7 @@ export const FAKE_MODELS = [
  * - "early-settings": reports agy 1.5.21, which offers --settings.
  * - "no-models": fails `agy models`, as without a connection.
  * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
+ * - "helium": reports agy 1.6.1, offers --settings, and lists Gemini Helium before older models.
  */
 export function installFakeAgy(binDir, behavior = "ok") {
   const statePath = path.join(binDir, "fake-agy-state.json");
@@ -69,7 +78,7 @@ const { execFileSync } = require("node:child_process");
 
 const STATE_PATH = ${JSON.stringify(statePath)};
 const BEHAVIOR = ${JSON.stringify(behavior)};
-const MODELS = ${JSON.stringify(behavior === "gemini-4" ? [...FAKE_GEMINI_4_MODELS, ...FAKE_MODELS] : FAKE_MODELS)};
+const MODELS = ${JSON.stringify(behavior === "gemini-4" ? [...FAKE_GEMINI_4_MODELS, ...FAKE_MODELS] : behavior === "helium" ? [...FAKE_HELIUM_MODELS, ...FAKE_MODELS] : FAKE_MODELS)};
 
 function loadState() {
   if (!fs.existsSync(STATE_PATH)) {
@@ -103,7 +112,7 @@ function flagValue(args, name) {
 const args = process.argv.slice(2);
 
 if (args.includes("--version")) {
-  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : BEHAVIOR === "gemini-4" ? "1.5.24\\n" : BEHAVIOR === "early-settings" ? "1.5.21\\n" : "1.3.5\\n");
+  process.stdout.write(BEHAVIOR === "old-version" ? "1.2.0\\n" : BEHAVIOR === "newer-version" ? "1.4.0\\n" : BEHAVIOR === "gemini-4" ? "1.5.24\\n" : BEHAVIOR === "helium" ? "1.6.1\\n" : BEHAVIOR === "early-settings" ? "1.5.21\\n" : "1.3.5\\n");
   process.exit(0);
 }
 
@@ -112,7 +121,7 @@ if (args.includes("--help")) {
   if (BEHAVIOR !== "old-version") {
     flags.push("--add-dir", "--json-schema");
   }
-  if (BEHAVIOR === "gemini-4" || BEHAVIOR === "early-settings") {
+  if (BEHAVIOR === "gemini-4" || BEHAVIOR === "helium" || BEHAVIOR === "early-settings") {
     flags.push("--settings", "--resume");
   }
   process.stdout.write("Usage of agy:\\n" + flags.map((flag) => "  " + flag + "   description").join("\\n") + "\\n");

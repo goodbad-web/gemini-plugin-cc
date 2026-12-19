@@ -723,6 +723,28 @@ test("Gemini 4: shortcuts pick Neon and Hydrogen, and efforts fit what the model
   assert.doesNotMatch(flash.stdout, /does not offer/);
 });
 
+test("Gemini Helium: setup recognizes it, flash prefers it, and efforts fit what it offers", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("helium");
+
+  const setup = JSON.parse(companion(["setup", "--json"], { cwd: ROOT, env }).stdout);
+  assert.equal(setup.ready, true);
+  assert.ok(setup.models.includes("gemini-helium-high"));
+  assert.ok(!setup.warnings.some((warning) => /no Gemini 4 model/.test(warning)));
+
+  const flash = companion(["task", "--model", "flash", "--effort", "max", "summarize"], { cwd: repo, env });
+  assert.equal(flash.status, 0, flash.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-helium");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "xhigh");
+  assert.match(flash.stdout, /gemini-helium does not offer --effort max \(it offers low, medium, high, xhigh\), so this run used --effort xhigh\./);
+
+  const helium = companion(["review", "helium:medium"], { cwd: repo, env });
+  assert.equal(helium.status, 0, helium.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-helium");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "medium");
+  assert.doesNotMatch(helium.stdout, /does not offer/);
+});
+
 test("on an agy with --settings, read-only runs turn off Auto mode and sandboxed write runs do not skip permissions", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake("gemini-4");

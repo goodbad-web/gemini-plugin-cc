@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Support Gemini Helium (`gemini-helium-*`): `--model flash` now prefers Gemini Helium before Gemini 4 Hydrogen and older Flash models, `--model helium` (and `helium:<effort>`) selects it directly, and `/gemini:setup` recognizes `gemini-helium-*` models without warning that no Gemini 4 model is listed. Verified against agy 1.6.1's `gemini-helium` model listing, `--effort xhigh`, and tool list.
+
 ## 1.4.1
 
 - `review --json` and `adversarial-review --json` have a `failure` field: `null` for a complete review, otherwise `kind` (`quota`, `capacity`, `authentication`, `incomplete`, `agy-unavailable`, `models-unavailable`, `cancelled`, `error`, ...) and `message`, so a script can tell a used-up quota from an outage or a broken run and fall back to another reviewer. A review that could not start, for example because agy is missing, now prints `{ "failure": ... }` on stdout with `--json` instead of only an error on stderr, also when a model shortcut such as `neon:high` could not be matched because agy is missing or lists no models. Argument errors stay on stderr.

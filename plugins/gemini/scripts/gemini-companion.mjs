@@ -419,9 +419,9 @@ async function buildSetupReport(cwd, actionsTaken = [], options = {}) {
     );
   }
 
-  if (models.length > 0 && !models.some((slug) => /^gemini-4-/i.test(slug))) {
+  if (models.length > 0 && !models.some((slug) => /^gemini-(?:4|helium)-/i.test(slug))) {
     warnings.push(
-      "agy lists no Gemini 4 model (such as Neon or Hydrogen) for this account, so `--model pro` and `--model flash` use older Pro and Flash models. Gemini 4 needs a recent agy (`agy update`) and an account or plan that offers it."
+      "agy lists no Gemini 4 model (such as Neon, Helium, or Hydrogen) for this account, so `--model pro` and `--model flash` use older Pro and Flash models. Gemini 4 and Helium need a recent agy (`agy update`) and an account or plan that offers them."
     );
   }
 

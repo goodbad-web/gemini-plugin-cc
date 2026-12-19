@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Support Gemini Helium (`gemini-helium-*`): `--model flash` now prefers Gemini Helium before Gemini 4 Hydrogen and older Flash models, `--model helium` (and `helium:<effort>`) selects it directly, and `/gemini:setup` recognizes `gemini-helium-*` models without warning that no Gemini 4 model is listed. Verified against agy 1.6.1's `gemini-helium` model listing, `--effort xhigh`, and tool list.
+- A command that was killed by a signal or could not start is no longer reported as having succeeded. `runCommand` reported such a command with exit status 0, so, for example, `git` killed while listing changes counted as a clean result.
 
 ## 1.4.1
 

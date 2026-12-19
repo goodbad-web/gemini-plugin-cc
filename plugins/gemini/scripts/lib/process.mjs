@@ -19,7 +19,8 @@ export function runCommand(command, args = [], options = {}) {
   return {
     command,
     args,
-    status: result.status ?? 0,
+    // null means the command never exited normally (spawn error or signal): never report success.
+    status: result.status ?? 1,
     signal: result.signal ?? null,
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",

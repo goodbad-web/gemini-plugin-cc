@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { terminateProcessTree } from "../plugins/gemini/scripts/lib/process.mjs";
+import process from "node:process";
+
+import { runCommand, terminateProcessTree } from "../plugins/gemini/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -81,4 +83,16 @@ test("terminateProcessTree reports a process that is already gone", () => {
     }
   });
   assert.deepEqual(outcome, { attempted: true, delivered: false, method: "process-group" });
+});
+
+test("runCommand never reports a command killed by a signal as a success", { skip: process.platform === "win32" }, () => {
+  const result = runCommand(process.execPath, ["-e", "process.kill(process.pid, 'SIGKILL')"]);
+  assert.equal(result.signal, "SIGKILL");
+  assert.notEqual(result.status, 0);
+});
+
+test("runCommand never reports a command that could not start as a success", () => {
+  const result = runCommand("/nonexistent/command-that-is-not-there");
+  assert.ok(result.error);
+  assert.notEqual(result.status, 0);
 });

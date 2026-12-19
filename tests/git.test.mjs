@@ -224,6 +224,56 @@ test("collectReviewContext cuts oversized diffs at a file boundary and lists omi
   assert.match(context.collectionGuidance, /view_file/);
 });
 
+test("collectReviewContext lists a file whose diff alone outgrows the budget", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "big.js"), "export const big = 1;\n");
+  run("git", ["add", "big.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "big.js"), `export const big = '${"x".repeat(4096)}';\n`);
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}), { maxInlineDiffBytes: 600 });
+
+  assert.equal(context.truncated, true);
+  assert.deepEqual(context.omittedFiles, ["big.js"]);
+  assert.match(context.content, /## Files Without Inline Diff\n\nbig\.js/);
+});
+
+test("collectReviewContext lists a file whose unstaged diff was cut even when its staged diff was kept", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const a = 1;\n");
+  run("git", ["add", "a.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const a = 'STAGED';\n");
+  run("git", ["add", "a.js"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), `export const a = '${"y".repeat(4096)}';\n`);
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}), { maxInlineDiffBytes: 600 });
+
+  assert.match(context.content, /## Staged Diff\n/);
+  assert.match(context.content, /## Unstaged Diff \(truncated\)/);
+  assert.deepEqual(context.omittedFiles, ["a.js"]);
+});
+
+test("collectReviewContext lists a file whose unstaged diff was omitted even when its staged diff was kept", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const a = 1;\n");
+  run("git", ["add", "a.js"], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), `export const a = '${"s".repeat(400)}';\n`);
+  run("git", ["add", "a.js"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const a = 'UNSTAGED';\n");
+
+  const target = resolveReviewTarget(cwd, {});
+  const fullDiffBytes = Buffer.byteLength(run("git", ["diff", "--cached"], { cwd }).stdout, "utf8");
+  const context = collectReviewContext(cwd, target, { maxInlineDiffBytes: fullDiffBytes });
+
+  assert.match(context.content, /## Unstaged Diff\n\n\(omitted: review budget exhausted\)/);
+  assert.deepEqual(context.omittedFiles, ["a.js"]);
+});
+
 test("collectReviewContext truncates branch diffs within the budget", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);

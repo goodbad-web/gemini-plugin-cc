@@ -71,12 +71,19 @@ function truncateUtf8(text, maxBytes) {
   return buffer.subarray(0, maxBytes).toString("utf8").replace(/�$/, "");
 }
 
+/** Where `file`'s diff header starts in `text`, or -1. */
+function findDiffHeader(text, file) {
+  const plain = text.indexOf(` b/${file}\n`);
+  return plain >= 0 ? plain : text.indexOf(` b/${file}"`);
+}
+
 /**
- * Reads several diffs into one budget. Returns the kept text, whether anything was cut,
- * and which of the changed files have no diff section in the kept text.
+ * Reads several diffs into one budget. Each section names the files it covers. Returns the kept
+ * text, whether anything was cut, and the files whose diff in some section is missing or cut short.
  */
-function collectDiffsWithinBudget(cwd, sections, budgetBytes, changedFiles) {
+function collectDiffsWithinBudget(cwd, sections, budgetBytes) {
   const kept = [];
+  const omitted = new Set();
   let remaining = budgetBytes;
   let truncated = false;
 
@@ -84,6 +91,7 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes, changedFiles) {
     if (remaining <= 0) {
       truncated = true;
       kept.push({ title: section.title, body: "(omitted: review budget exhausted)" });
+      section.files.forEach((file) => omitted.add(file));
       continue;
     }
     const { text, overflowed } = readGitOutputWithinBudget(cwd, section.args, remaining);
@@ -99,14 +107,25 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes, changedFiles) {
     const body = lastFileStart > 0 ? clipped.slice(0, lastFileStart + 1) : clipped;
     kept.push({ title: `${section.title} (truncated)`, body });
     remaining = 0;
+
+    for (const file of section.files) {
+      if (findDiffHeader(body, file) < 0) {
+        omitted.add(file);
+      }
+    }
+    if (lastFileStart <= 0) {
+      // Even the first file did not fit: its diff is shown cut short, so list it too.
+      const partial = section.files
+        .map((file) => ({ file, at: findDiffHeader(body, file) }))
+        .filter((entry) => entry.at >= 0)
+        .sort((a, b) => b.at - a.at)[0];
+      if (partial) {
+        omitted.add(partial.file);
+      }
+    }
   }
 
-  const keptText = kept.map((section) => section.body).join("\n");
-  const omittedFiles = truncated
-    ? changedFiles.filter((file) => !keptText.includes(` b/${file}\n`) && !keptText.includes(` b/${file}"`))
-    : [];
-
-  return { sections: kept, truncated, omittedFiles, remaining: Math.max(remaining, 0) };
+  return { sections: kept, truncated, omittedFiles: listUniqueFiles([...omitted]), remaining: Math.max(remaining, 0) };
 }
 
 function buildBranchComparison(cwd, baseRef) {
@@ -407,11 +426,10 @@ function collectWorkingTreeContext(cwd, state, budgetBytes) {
   const diffs = collectDiffsWithinBudget(
     cwd,
     [
-      { title: "Staged Diff", args: ["diff", "--cached", ...DIFF_ARGS] },
-      { title: "Unstaged Diff", args: ["diff", ...DIFF_ARGS] }
+      { title: "Staged Diff", args: ["diff", "--cached", ...DIFF_ARGS], files: state.staged },
+      { title: "Unstaged Diff", args: ["diff", ...DIFF_ARGS], files: state.unstaged }
     ],
-    budgetBytes,
-    listUniqueFiles(state.staged, state.unstaged)
+    budgetBytes
   );
   const untracked = formatUntrackedFilesWithinBudget(cwd, state.untracked, diffs.remaining);
   const omittedFiles = [...diffs.omittedFiles, ...untracked.omittedFiles];
@@ -439,9 +457,8 @@ function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranc
   const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
   const diffs = collectDiffsWithinBudget(
     cwd,
-    [{ title: "Branch Diff", args: ["diff", ...DIFF_ARGS, comparison.commitRange] }],
-    budgetBytes,
-    changedFiles
+    [{ title: "Branch Diff", args: ["diff", ...DIFF_ARGS, comparison.commitRange], files: changedFiles }],
+    budgetBytes
   );
 
   return {

@@ -5,6 +5,7 @@
 - Support Gemini Helium (`gemini-helium-*`): `--model flash` now prefers Gemini Helium before Gemini 4 Hydrogen and older Flash models, `--model helium` (and `helium:<effort>`) selects it directly, and `/gemini:setup` recognizes `gemini-helium-*` models without warning that no Gemini 4 model is listed. Verified against agy 1.6.1's `gemini-helium` model listing, `--effort xhigh`, and tool list.
 - A command that was killed by a signal or could not start is no longer reported as having succeeded. `runCommand` reported such a command with exit status 0, so, for example, `git` killed while listing changes counted as a clean result.
 - On Windows, cancelling a job whose process had already exited no longer fails when Windows is not in English. taskkill's exit code 128 now counts as "already stopped"; before, only its English message did.
+- When a review's diff outgrows its budget, "Files Without Inline Diff" also lists a file whose diff alone outgrew the budget and is shown cut short, and a file whose staged diff was shown but whose unstaged diff was cut or left out. Before, Gemini was not told to read those files.
 
 ## 1.4.1
 

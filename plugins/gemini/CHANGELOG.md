@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- When a run hits agy's usage limit, the failure message names the model group that ran out (all Gemini models share one) and when its limit resets, from `agy usage`, and the groups that still have quota. Until the reset, reviews, tasks, and the review gate with a model from that group fail at once with a `quota` failure instead of starting agy and waiting for the same error. Without `agy usage` (agy before 1.6), the reset time comes from agy's `Resets in ...` and only the failed model is blocked. A successful run with a model from the group or `/gemini:setup` ends the block early. The message no longer suggests another model from `agy models`, which shares the same limit.
 - Support Gemini Helium (`gemini-helium-*`): `--model flash` now prefers Gemini Helium before Gemini 4 Hydrogen and older Flash models, `--model helium` (and `helium:<effort>`) selects it directly, and `/gemini:setup` recognizes `gemini-helium-*` models without warning that no Gemini 4 model is listed. Verified against agy 1.6.1's `gemini-helium` model listing, `--effort xhigh`, and tool list.
 - A command that was killed by a signal or could not start is no longer reported as having succeeded. `runCommand` reported such a command with exit status 0, so, for example, `git` killed while listing changes counted as a clean result.
 - On Windows, cancelling a job whose process had already exited no longer fails when Windows is not in English. taskkill's exit code 128 now counts as "already stopped"; before, only its English message did.

@@ -67,6 +67,10 @@ export const FAKE_MODELS = [
  * - "no-models": fails `agy models`, as without a connection.
  * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
  * - "helium": reports agy 1.6.1, offers --settings, and lists Gemini Helium before older models.
+ * - "weekly-quota": fails turns with any model but Claude because the weekly limit is used up, and
+ *   `agy usage --json` reports the Gemini group used up for three more hours. Other behaviors have no
+ *   `usage` command, like agy before 1.6.
+ * - "quota-reset": fails every turn with agy's "Resets in 3h0m0s" quota message.
  */
 export function installFakeAgy(binDir, behavior = "ok") {
   const statePath = path.join(binDir, "fake-agy-state.json");
@@ -135,6 +139,31 @@ if (args[0] === "models") {
   }
   const models = BEHAVIOR === "no-pro-models" ? MODELS.filter(([slug]) => !slug.includes("-pro")) : MODELS;
   process.stdout.write("Fetching available models...\\n" + models.map(([slug, name]) => slug + "\\t" + name).join("\\n") + "\\n");
+  process.exit(0);
+}
+
+if (args[0] === "usage") {
+  if (BEHAVIOR !== "weekly-quota") {
+    process.stderr.write('unknown command "usage"\\n');
+    process.exit(1);
+  }
+  const reset = new Date(Date.now() + 3 * 3600 * 1000).toISOString().replace(/\\.\\d{3}Z$/, "Z");
+  const groups = [
+    {
+      name: "Gemini Models",
+      description: "Models within this group: Gemini 3.8 Flash, Gemini 3.1 Pro",
+      buckets: [
+        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0, reset_time: reset },
+        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", disabled: true, remaining_fraction: 0.9 }
+      ]
+    },
+    {
+      name: "Claude and GPT models",
+      description: "Models within this group: Claude Sonnet 4.6",
+      buckets: [{ id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.77, reset_time: reset }]
+    }
+  ];
+  process.stdout.write(JSON.stringify({ conversation_id: "", status: "SUCCESS", command: { name: "usage", data: { groups } } }) + "\\n");
   process.exit(0);
 }
 
@@ -319,6 +348,10 @@ if (BEHAVIOR === "eligibility") {
 if (BEHAVIOR === "partial-json-error") {
   say("{\\"partial\\": ");
   finish("ERROR", { error: "503 UNAVAILABLE: the model is overloaded" });
+}
+
+if ((BEHAVIOR === "weekly-quota" && !String(model || "").startsWith("claude")) || BEHAVIOR === "quota-reset") {
+  finish("ERROR", { error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h0m0s." });
 }
 
 if (BEHAVIOR === "api-error") {

@@ -280,7 +280,8 @@ test("classifyRunError recognizes agy's failure modes", () => {
   assert.equal(classifyRunError({ exitCode: 1, result: { status: "ERROR", error: "403 PERMISSION_DENIED: API has not been used in project my" } }).kind, "account-config");
   const quota = classifyRunError({ exitCode: 1, result: { status: "ERROR", error: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 165h42m31s." } });
   assert.equal(quota.kind, "quota");
-  assert.match(quota.message, /Resets in 165h42m31s\. Pick another model from `agy models` with `--model`/);
+  assert.match(quota.message, /Resets in 165h42m31s\. Models in the same agy model group share one limit; run `agy usage`/);
+  assert.equal(quota.detail, "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 165h42m31s.");
   assert.equal(classifyRunError({ exitCode: 1, guardNotLoaded: true, signal: "SIGTERM" }).kind, "guard-not-loaded");
   assert.equal(classifyRunError({ exitCode: 1, result: { status: "ERROR", error: "503 UNAVAILABLE: high demand" } }).kind, "capacity");
   const model = classifyRunError({

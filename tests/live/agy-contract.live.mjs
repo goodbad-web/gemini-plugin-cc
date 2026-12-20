@@ -45,7 +45,8 @@ function blockedTools(result) {
 }
 
 function turn(repo, prompt, extra = {}) {
-  return runAgyTurn(repo, { prompt, model: MODEL, timeoutMs: 4 * 60 * 1000, ...extra });
+  // A quota block left by an earlier run would end the turn without starting agy, which these tests check.
+  return runAgyTurn(repo, { prompt, model: MODEL, timeoutMs: 4 * 60 * 1000, ignoreQuotaBlock: true, ...extra });
 }
 
 test("agy is installed and has the flags the plugin needs", options, (t) => {

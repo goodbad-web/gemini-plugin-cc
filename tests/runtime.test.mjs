@@ -429,6 +429,75 @@ for (const [behavior, kind, message] of [
   });
 }
 
+test("a used-up model group ends later runs with its models without starting agy", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("weekly-quota");
+
+  const first = JSON.parse(companion(["review", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(first.failure.kind, "quota");
+  assert.match(first.failure.message, /Resets in 3h0m0s\. This is the weekly limit of agy's "Gemini Models" model group, which resets at \S+Z \(in (2h 5\dm|3h)\)\./);
+  assert.match(first.failure.message, /Every model in that group \(Gemini 3\.8 Flash, Gemini 3\.1 Pro\) shares the limit/);
+  assert.match(first.failure.message, /Groups with quota left: Claude and GPT models\./);
+  const started = headlessInvocations(binDir).length;
+
+  for (const args of [["review", "--json"], ["review", "pro:high", "--json"], ["review", "--model", "gemini-3.8-flash-low", "--json"]]) {
+    const result = companion(args, { cwd: repo, env });
+    assert.equal(result.status, 1, args.join(" "));
+    const payload = JSON.parse(result.stdout);
+    assert.equal(payload.failure.kind, "quota");
+    assert.match(payload.failure.message, /^Gemini was not started: an earlier run at \S+Z hit the weekly limit of agy's "Gemini Models" model group/);
+  }
+  assert.equal(headlessInvocations(binDir).length, started);
+
+  // Claude models count against another group, and setup always asks agy.
+  assert.equal(companion(["task", "--model", "claude-sonnet-4-6", "look at the README"], { cwd: repo, env }).status, 0);
+  assert.equal(headlessInvocations(binDir).length, started + 1);
+  companion(["setup", "--json"], { cwd: repo, env });
+  assert.equal(headlessInvocations(binDir).length, started + 2);
+});
+
+test("a successful /gemini:setup check lifts a quota block", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("weekly-quota");
+
+  companion(["review", "pro:high", "--json"], { cwd: repo, env });
+  assert.match(JSON.parse(companion(["review", "pro:high", "--json"], { cwd: repo, env }).stdout).failure.message, /^Gemini was not started/);
+  // The plan was upgraded: the same agy answers again.
+  installFakeAgy(binDir, "ok");
+  companion(["setup", "--json"], { cwd: repo, env });
+  const started = headlessInvocations(binDir).length;
+
+  assert.equal(companion(["review", "pro:high", "--json"], { cwd: repo, env }).status, 0);
+  assert.equal(headlessInvocations(binDir).length, started + 1);
+});
+
+test("agy's reset time blocks the model when agy has no usage command", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("quota-reset");
+
+  const first = JSON.parse(companion(["review", "pro:high", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(first.failure.kind, "quota");
+  assert.match(first.failure.message, /Resets in 3h0m0s\. Models in the same agy model group share one limit; .* Until \S+Z \(in (2h 5\dm|3h)\), the plugin ends runs with this model at once/);
+  const started = headlessInvocations(binDir).length;
+
+  const second = JSON.parse(companion(["review", "pro:high", "--json"], { cwd: repo, env }).stdout);
+  assert.match(second.failure.message, /^Gemini was not started: an earlier run at \S+Z hit a usage limit, which resets at/);
+  assert.equal(headlessInvocations(binDir).length, started);
+  // Another model may have quota left, so it still starts agy.
+  companion(["review", "flash:high", "--json"], { cwd: repo, env });
+  assert.equal(headlessInvocations(binDir).length, started + 1);
+});
+
+test("a quota error without a reset time does not block later runs", () => {
+  const repo = makeDirtyRepo();
+  const { binDir, env } = setupFake("api-error");
+
+  companion(["review", "--json"], { cwd: repo, env });
+  const started = headlessInvocations(binDir).length;
+  assert.equal(JSON.parse(companion(["review", "--json"], { cwd: repo, env }).stdout).failure.kind, "quota");
+  assert.equal(headlessInvocations(binDir).length, started + 1);
+});
+
 test("review --json has no failure for a complete review", () => {
   const repo = makeDirtyRepo();
   const { env } = setupFake();

@@ -46,6 +46,18 @@ import {
 } from "./agy-guard.mjs";
 import { readJsonFile } from "./fs.mjs";
 import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
+import {
+  clearQuotaRecord,
+  describeReset,
+  exhaustedGroups,
+  findQuotaBlock,
+  groupsWithQuota,
+  modelFamilyName,
+  parseResetDelay,
+  parseUsageReport,
+  recordQuotaBlocks,
+  releaseQuotaBlocks
+} from "./quota.mjs";
 
 const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 const RUNNER_SCRIPT = path.join(PLUGIN_ROOT, "scripts", "agy-runner.mjs");
@@ -76,6 +88,11 @@ export const WRITE_TASK_CONSTRAINTS = [
   "</operating_constraints>"
 ].join("\n");
 
+const QUOTA_HINT = "Models in the same agy model group share one limit; run `agy usage` to see which groups have quota left and when each limit resets.";
+// `agy usage` and `agy models` ask the server, which takes a few seconds.
+const USAGE_TIMEOUT_MS = 20 * 1000;
+// agy's "Resets in" and `agy usage` are read a few seconds apart; a larger gap means another limit.
+const RESET_MATCH_MS = 15 * 60 * 1000;
 const AUTH_PROBE_PROMPT = "Reply with exactly the word OK and nothing else.";
 const AUTH_PROBE_TIMEOUT_MS = 2 * 60 * 1000;
 const REQUIRED_HELP_FLAGS = [
@@ -421,7 +438,7 @@ export function listAgyModels(cwd, options = {}) {
   if (modelListCache.has(availability.path)) {
     return modelListCache.get(availability.path);
   }
-  const result = runCommand(availability.path, ["models"], { cwd, env });
+  const result = runCommand(availability.path, ["models"], { cwd, env, timeout: options.timeout });
   const models = result.status === 0 ? parseModelList(`${result.stdout}\n${result.stderr}`) : [];
   modelListCache.set(availability.path, models);
   return models;
@@ -876,10 +893,12 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
 
   const quotaLine = firstLineMatching(diagnostics, /quota|RESOURCE_EXHAUSTED|rate limit|\b429\b/i);
   if (quotaLine) {
-    // agy counts quota per model, so another model often still answers.
+    // agy counts quota per model group (all Gemini models share one), not per model.
+    const detail = shorten(quotaLine, 240);
     return {
       kind: "quota",
-      message: `Gemini hit a usage limit: ${shorten(quotaLine, 240)} Pick another model from \`agy models\` with \`--model\`, or wait for the limit to reset.`
+      detail,
+      message: `Gemini hit a usage limit: ${detail} ${QUOTA_HINT}`
     };
   }
 
@@ -963,6 +982,163 @@ export function assertNoWorkspaceHooks(cwd, env = process.env) {
 }
 
 /**
+ * Runs `agy usage --json` and returns its model groups, or null when this agy has no usage
+ * command, is not signed in, or does not answer in time.
+ */
+export function readAgyUsage(cwd, { env = process.env, agyPath = ensureAgyAvailable(cwd, { env }).path } = {}) {
+  const result = runCommand(agyPath, ["usage", "--json"], { cwd, env, timeout: USAGE_TIMEOUT_MS });
+  return result.status === 0 ? parseUsageReport(result.stdout) : null;
+}
+
+function safeFindQuotaBlock(agyPath, model, env) {
+  try {
+    return findQuotaBlock(agyPath, model, { env });
+  } catch {
+    // An unreadable record must not stop a run that could succeed.
+    return null;
+  }
+}
+
+function quotaBlockedMessage(block, now = Date.now()) {
+  const limit = block.group ? `the ${block.limit ?? "usage limit"} of agy's "${block.group}" model group` : "a usage limit";
+  const since = block.recordedAt ? ` at ${block.recordedAt.replace(/\.\d{3}Z$/, "Z")}` : "";
+  return [
+    `Gemini was not started: an earlier run${since} hit ${limit}, which resets at ${describeReset(block.resetAt, now)}.`,
+    block.group ? "Every model in that group shares the limit." : "",
+    `Wait for the reset, choose a model outside ${block.group ? "that group" : "that limit"} with \`--model\`, or run \`/gemini:setup\` to check again, for example after upgrading the plan.`
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** What runAgyTurn returns for a run it did not start because the quota is known to be used up. */
+function quotaBlockedResult(block, write, onProgress) {
+  const message = quotaBlockedMessage(block);
+  emitProgress(onProgress, `Gemini run skipped: ${shorten(message, 160)}`, "failed");
+  return {
+    status: 1,
+    exitCode: null,
+    signal: null,
+    sessionId: null,
+    model: null,
+    finalMessage: "",
+    structuredOutput: null,
+    deniedActions: [],
+    touchedFiles: [],
+    toolCalls: [],
+    blockedToolCalls: [],
+    usage: null,
+    warnings: [],
+    error: { kind: "quota", message },
+    stderr: "",
+    sandboxed: false,
+    guarded: false,
+    guardLoaded: null,
+    write
+  };
+}
+
+/**
+ * Records which models ran out of quota and until when, from `agy usage` or else from agy's
+ * "Resets in" text, and returns a message that names the group and the reset time.
+ * Returns null when it cannot tell when the limit resets, such as for a short rate limit.
+ */
+function recordQuotaExhaustion(cwd, { env, agyPath, detail, requestedModel, sessionModel }) {
+  // Later runs are looked up by the model they ask for, so that one counts first.
+  const failed = requestedModel ?? (sessionModel ? baseModelName(String(sessionModel)) : null);
+  const includesDefault = !requestedModel;
+  const now = Date.now();
+  const usage = readAgyUsage(cwd, { env, agyPath });
+  const exhausted = usage ? exhaustedGroups(usage) : [];
+  /** @type {import("./quota.mjs").QuotaBlock[]} */
+  const blocks = [];
+  /** @type {{ block: import("./quota.mjs").QuotaBlock, families: string[] } | null} */
+  let own = null;
+  if (exhausted.length > 0) {
+    let listed = [];
+    try {
+      listed = listAgyModels(cwd, { env, timeout: USAGE_TIMEOUT_MS });
+    } catch {
+      listed = [];
+    }
+    for (const entry of exhausted) {
+      const models = [...new Set(listed.filter((model) => entry.families.includes(modelFamilyName(model.name))).map((model) => baseModelName(model.slug)))];
+      const block = { group: entry.group, limit: entry.limit, resetAt: entry.resetAt, models, includesDefault: false };
+      blocks.push(block);
+      if (failed && models.includes(failed)) {
+        own = { block, families: entry.families };
+      }
+    }
+    // A model `agy models` does not list (or agy's default model) cannot be placed in a group. With
+    // one group used up and agy's reset time matching that group's, it is that group.
+    const failedListed = Boolean(failed) && listed.some((model) => baseModelName(model.slug) === failed);
+    const delay = parseResetDelay(detail);
+    const resetMatches = delay !== null && blocks.length === 1 && Math.abs(now + delay - Date.parse(blocks[0].resetAt)) <= RESET_MATCH_MS;
+    if (!own && !failedListed && resetMatches) {
+      own = { block: blocks[0], families: exhausted[0].families };
+      if (failed) {
+        own.block.models.push(failed);
+      }
+    }
+    if (own) {
+      own.block.includesDefault = includesDefault;
+    }
+  }
+
+  let message = null;
+  if (own) {
+    const left = usage ? groupsWithQuota(usage) : [];
+    message = [
+      `Gemini hit a usage limit: ${detail}`,
+      `This is the ${own.block.limit} of agy's "${own.block.group}" model group, which resets at ${describeReset(own.block.resetAt, now)}.`,
+      `Every model in that group${own.families.length ? ` (${own.families.join(", ")})` : ""} shares the limit, so another one of them will not help.`,
+      left.length ? `Groups with quota left: ${left.join(", ")}.` : "",
+      "Until the reset, the plugin ends runs with these models at once instead of starting agy."
+    ]
+      .filter(Boolean)
+      .join(" ");
+  } else {
+    const delay = parseResetDelay(detail);
+    if (delay) {
+      const resetAt = new Date(now + delay).toISOString();
+      blocks.push({ group: null, limit: null, resetAt, models: failed ? [failed] : [], includesDefault });
+      message = `Gemini hit a usage limit: ${detail} ${QUOTA_HINT} Until ${describeReset(resetAt, now)}, the plugin ends runs with this model at once instead of starting agy.`;
+    }
+  }
+  recordQuotaBlocks(agyPath, blocks, { env, now });
+  return message;
+}
+
+/**
+ * Updates the quota record after a run: a success lifts the blocks for its model, a used-up quota
+ * adds one, and a successful check that ignored the blocks (`/gemini:setup`) removes them all, so
+ * a run that still hits the limit records it again.
+ */
+function noteQuotaOutcome(cwd, { env, availability, result, requestedModel, checkAgain }) {
+  try {
+    if (result.status === 0 && checkAgain) {
+      clearQuotaRecord(availability.path, env);
+      return;
+    }
+    if (result.status === 0) {
+      releaseQuotaBlocks(availability.path, requestedModel, { env });
+      if (result.model && baseModelName(String(result.model)) !== requestedModel) {
+        releaseQuotaBlocks(availability.path, baseModelName(String(result.model)), { env });
+      }
+      return;
+    }
+    if (result.error?.kind === "quota" && result.error.detail) {
+      const message = recordQuotaExhaustion(cwd, { env, agyPath: availability.path, detail: result.error.detail, requestedModel, sessionModel: result.model });
+      if (message) {
+        result.error = { ...result.error, message };
+      }
+    }
+  } catch {
+    // Quota bookkeeping only saves time; it must never change whether a run succeeded.
+  }
+}
+
+/**
  * Runs one headless agy turn and resolves after the process exits.
  */
 export async function runAgyTurn(cwd, options = {}) {
@@ -977,6 +1153,13 @@ export async function runAgyTurn(cwd, options = {}) {
   const onProgress = options.onProgress ?? null;
   const write = Boolean(options.write);
   assertNoWorkspaceHooks(cwd, env);
+  const requestedModel = options.model ? baseModelName(String(options.model)) : null;
+  if (!options.ignoreQuotaBlock) {
+    const block = safeFindQuotaBlock(availability.path, requestedModel, env);
+    if (block) {
+      return quotaBlockedResult(block, write, onProgress);
+    }
+  }
   const guardMode = write ? (options.web === false ? "write-offline" : "write") : "read-only";
   const guard = options.guard === false ? null : createAgyGuard({ mode: guardMode, workspaceRoot: cwd, sandbox: write && Boolean(options.sandbox) });
   const workspaceNote = guardWorkspaceNote(guard);
@@ -1001,6 +1184,7 @@ export async function runAgyTurn(cwd, options = {}) {
       // A crashed hook logs nothing, so keep the failures that only the stream reports.
       result.blockedToolCalls = [...logged, ...result.blockedToolCalls.filter((call) => isGuardFailure(call))];
     }
+    noteQuotaOutcome(cwd, { env, availability, result, requestedModel, checkAgain: Boolean(options.ignoreQuotaBlock) });
     return result;
   } finally {
     guard?.cleanup();
@@ -1241,6 +1425,8 @@ export async function getAgyAuthStatus(cwd, options = {}) {
       prompt: AUTH_PROBE_PROMPT,
       write: false,
       env,
+      // Setup is how a user checks again after a quota block, for example after upgrading the plan.
+      ignoreQuotaBlock: true,
       timeoutMs: options.timeoutMs ?? AUTH_PROBE_TIMEOUT_MS
     });
     if (probe.status === 0) {

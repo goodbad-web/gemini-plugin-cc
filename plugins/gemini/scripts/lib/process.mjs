@@ -8,6 +8,7 @@ export function runCommand(command, args = [], options = {}) {
     encoding: "utf8",
     input: options.input,
     maxBuffer: options.maxBuffer,
+    timeout: options.timeout,
     stdio: options.stdio ?? "pipe",
     // Never through a shell, on Windows either: cmd.exe would interpret characters in the arguments,
     // which include repository paths and model names. agy.exe, git.exe, and taskkill.exe start

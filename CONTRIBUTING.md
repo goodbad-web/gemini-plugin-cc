@@ -25,7 +25,7 @@ claude plugin validate --strict plugins/gemini
 GEMINI_PLUGIN_LIVE=1 npm run test:live
 ```
 
-agy counts quota per model. If your Gemini quota is used up, point the tests at another model that `agy models` lists:
+agy counts quota per model group, and all Gemini models share one. If your Gemini quota is used up, point the tests at a model from another group that `agy models` lists:
 
 ```bash
 GEMINI_PLUGIN_LIVE=1 GEMINI_PLUGIN_LIVE_MODEL=claude-sonnet-4-6 npm run test:live

@@ -176,7 +176,9 @@ Examples:
 
 Shows the final stored Gemini output for a finished job, with the agy conversation ID and an `agy --conversation <id>` command. Run that command from the repository root to continue the conversation directly in agy. For a job that is still running it says so; `/gemini:result <id> --wait` waits for the job, for up to 9 minutes, and then shows its result. Without an id, `--wait` waits for the only job running in the session, lists the running jobs when several run, and shows the latest finished job when none runs.
 
-Review and task output ends with the tool calls the plugin's guard blocked, if any, and the run's token usage, for example `Usage: 45,251 tokens (43,680 input, 1,571 output)`. agy counts usage against your account's quota per model.
+Review and task output ends with the tool calls the plugin's guard blocked, if any, and the run's token usage, for example `Usage: 45,251 tokens (43,680 input, 1,571 output)`. agy counts usage against your account's quota for the model's group: all Gemini models share one weekly limit and one 5-hour limit, and Claude and GPT models share another. Run `agy usage` to see what is left.
+
+When a run hits a limit, the plugin asks `agy usage` which group ran out and when it resets, and says so in the failure message. Until that time, reviews, tasks, and the review gate with a model from that group fail at once with a `quota` failure that says `Gemini was not started`, instead of starting agy. Without `agy usage` (agy before 1.6), the plugin takes the reset time from agy's `Resets in ...` and blocks only the model that failed. A successful run with a model from the group, or `/gemini:setup`, which always asks agy, ends the block early, for example after you upgrade the plan.
 
 If the guard itself failed, for example because it crashed or agy renamed a tool, the verdict reads `incomplete`, the review exits with 1, and its job is marked failed. Do not read such a review as an approval. Tasks print a warning before their answer instead. With `--json`, check the `incomplete` field: it holds the reason, or `null`, while `result.verdict` keeps Gemini's own answer.
 
@@ -226,7 +228,7 @@ When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini r
 - After three blocks in a row in one session, the next stop goes through with a message that repeats the last finding.
 - If the review cannot run, for example because the sign-in expired, the quota is used up, or the review took longer than 13 minutes, the stop goes through with a message that says why.
 
-The gate can use its own model and effort, which helps because agy counts quota per model:
+The gate can use its own model and effort. A cheaper model or a lower effort uses less of the quota:
 
 ```bash
 /gemini:setup --review-gate-model flash:low
@@ -458,7 +460,8 @@ Run `/gemini:setup` first: it checks agy, the sign-in, the tool guard, and the m
 | `The Antigravity CLI (agy) is not available` | Install agy (Gemini desktop app, or [antigravity.google/download](https://antigravity.google/download)). If it is installed but `agy` does not start in your terminal, it is not on your `PATH`: run `agy install`, link it into `~/.local/bin`, or set `GEMINI_COMPANION_AGY_PATH`. |
 | `agy is not signed in or its sign-in expired` | Run `agy` in a terminal, type `/login`, and sign in. |
 | `Antigravity refused this account` | Antigravity is not available for that account or location. Sign in with another account or from a supported location. |
-| `Gemini hit a usage limit: Individual quota reached ... Resets in ...` | agy counts quota per model. Pick another model from `agy models` with `--model`, or wait for the reset. |
+| `Gemini hit a usage limit: Individual quota reached ... Resets in ...` | The model's group used up its limit; the message names the group and the reset time. Other Gemini models share the limit, so wait for the reset, or pick a model from a group with quota left (`agy usage`) with `--model`. |
+| `Gemini was not started: an earlier run ... hit ...` | An earlier run found the limit used up, so the plugin did not start agy. Wait for the reset it names, or run `/gemini:setup` to check again. |
 | `agy rejected the model or effort` | The model name is unknown, or the model does not support that `--effort`. `/gemini:setup` lists your models. |
 | `agy cannot use this model` | Your account or plan does not offer the model, for example Gemini 4 on a plan without it. The message lists the models agy offers when agy names them; `--model pro` and `--model flash` fall back to them. |
 | `agy lists no Gemini 4 model` (from `/gemini:setup`) | Update agy with `agy update`. If Gemini 4 or Helium still does not appear, your account or plan does not offer them. |
@@ -481,7 +484,7 @@ npm run build
 
 `npm test` uses a fake `agy` executable that speaks agy's stream-json protocol and runs the guard's hooks, and makes no network calls. `npm run build` type-checks the runtime scripts. See [CONTRIBUTING.md](CONTRIBUTING.md) for the release process and [SECURITY.md](SECURITY.md) for the threat model and how to report a vulnerability.
 
-`npm run test:live` checks the agy behavior the plugin relies on against the real agy: hook discovery, guard denials, the liveness marker, the sandbox, structured output, resume, and error shapes. It sends about nine short prompts that count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`. agy counts quota per model, so `GEMINI_PLUGIN_LIVE_MODEL` can point it at another model:
+`npm run test:live` checks the agy behavior the plugin relies on against the real agy: hook discovery, guard denials, the liveness marker, the sandbox, structured output, resume, and error shapes. It sends about nine short prompts that count against your agy quota, so it only runs with `GEMINI_PLUGIN_LIVE=1`. agy counts quota per model group, so `GEMINI_PLUGIN_LIVE_MODEL` can point it at a model from another group:
 
 ```bash
 GEMINI_PLUGIN_LIVE=1 GEMINI_PLUGIN_LIVE_MODEL=claude-sonnet-4-6 npm run test:live

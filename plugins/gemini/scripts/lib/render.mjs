@@ -1,5 +1,7 @@
+import { fencedBlock } from "./markdown.mjs";
+
 function severityRank(severity) {
-  switch (severity) {
+  switch (severity.toLowerCase()) {
     case "critical":
       return 0;
     case "high":
@@ -57,6 +59,16 @@ function normalizeReviewFinding(finding, index) {
     line_end: lineEnd,
     recommendation: typeof source.recommendation === "string" ? source.recommendation.trim() : ""
   };
+}
+
+/** Indents the lines after the first, so text with several lines stays inside its list item. */
+function indentContinuation(text) {
+  return text.replace(/\r?\n(?=[^\r\n])/g, "\n  ");
+}
+
+/** Titles, file names, and steps share their line with other text. */
+function singleLine(text) {
+  return text.replace(/\s*[\r\n]+\s*/g, " ");
 }
 
 function normalizeReviewResultData(data) {
@@ -330,7 +342,7 @@ export function renderReviewResult(parsedResult, meta) {
   if (!parsedResult.parsed && meta.failureMessage) {
     const lines = [`# Gemini ${meta.reviewLabel}`, "", `Target: ${meta.targetLabel}`, "Gemini run failed.", "", meta.failureMessage];
     if (parsedResult.rawOutput) {
-      lines.push("", "Partial output:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", "Partial output:", "", fencedBlock(parsedResult.rawOutput, "text"));
     }
     appendWarningsSection(lines, meta.warnings);
     appendRunDetails(lines, meta);
@@ -352,7 +364,7 @@ export function renderReviewResult(parsedResult, meta) {
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", "Raw final message:", "", fencedBlock(parsedResult.rawOutput, "text"));
     }
 
     appendWarningsSection(lines, meta.warnings);
@@ -374,7 +386,7 @@ export function renderReviewResult(parsedResult, meta) {
     ];
 
     if (parsedResult.rawOutput) {
-      lines.push("", "Raw final message:", "", "```text", parsedResult.rawOutput, "```");
+      lines.push("", "Raw final message:", "", fencedBlock(parsedResult.rawOutput, "text"));
     }
 
     appendWarningsSection(lines, meta.warnings);
@@ -402,10 +414,10 @@ export function renderReviewResult(parsedResult, meta) {
     lines.push("Findings:");
     for (const finding of findings) {
       const lineSuffix = formatLineRange(finding);
-      lines.push(`- [${finding.severity}] ${finding.title} (${finding.file}${lineSuffix})`);
-      lines.push(`  ${finding.body}`);
+      lines.push(`- [${singleLine(finding.severity)}] ${singleLine(finding.title)} (${singleLine(finding.file)}${lineSuffix})`);
+      lines.push(`  ${indentContinuation(finding.body)}`);
       if (finding.recommendation) {
-        lines.push(`  Recommendation: ${finding.recommendation}`);
+        lines.push(`  Recommendation: ${indentContinuation(finding.recommendation)}`);
       }
     }
   }
@@ -413,7 +425,7 @@ export function renderReviewResult(parsedResult, meta) {
   if (data.next_steps.length > 0) {
     lines.push("", "Next steps:");
     for (const step of data.next_steps) {
-      lines.push(`- ${step}`);
+      lines.push(`- ${indentContinuation(step)}`);
     }
   }
 

@@ -7,6 +7,7 @@ import {
   collectReviewContext,
   describeChangedPaths,
   describeRefChanges,
+  detectDefaultBranch,
   formatFileListing,
   listChangedFiles,
   listRepositoryFiles,
@@ -293,6 +294,117 @@ test("collectReviewContext truncates branch diffs within the budget", () => {
   assert.ok(Buffer.byteLength(context.content, "utf8") < 4096);
 });
 
+test("collectReviewContext does not depend on the user's git settings", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  for (const name of ["a.js", "b.js"]) {
+    fs.writeFileSync(path.join(cwd, name), "export const value = 1;\n");
+  }
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  const ranMarker = path.join(makeTempDir(), "fsmonitor-ran");
+  const monitor = path.join(makeTempDir(), "monitor.sh");
+  fs.writeFileSync(monitor, `#!/bin/sh\ntouch '${ranMarker}'\n`, { mode: 0o755 });
+  for (const [key, value] of [
+    ["diff.noprefix", "true"],
+    ["diff.mnemonicPrefix", "true"],
+    ["color.ui", "always"],
+    ["color.diff", "always"],
+    ["color.status", "always"],
+    ["status.branch", "true"],
+    ["core.fsmonitor", monitor]
+  ]) {
+    run("git", ["config", key, value], { cwd });
+  }
+  fs.writeFileSync(path.join(cwd, "a.js"), "export const value = 2;\n");
+  fs.writeFileSync(path.join(cwd, "b.js"), `export const value = '${"z".repeat(4096)}';\n`);
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, {}), { maxInlineDiffBytes: 1024 });
+
+  assert.doesNotMatch(context.content, /\u001b\[/);
+  assert.match(context.content, /## Git Status\n\n M a\.js\n M b\.js\n/);
+  assert.match(context.content, /diff --git a\/a\.js b\/a\.js/);
+  // a.js fits the budget, so only b.js is listed.
+  assert.deepEqual(context.omittedFiles, ["b.js"]);
+  assert.equal(fs.existsSync(ranMarker), false);
+});
+
+test("collectReviewContext recognizes the diffs of quoted names, submodules, and unmerged files", { skip: process.platform === "win32" }, () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const quoted = ['a "quoted".js', "a\\back\\slash.js", "a\ttab.js", "a bell\u0007.js", "a b/c d.js"];
+  fs.mkdirSync(path.join(cwd, "a b"));
+  for (const name of [...quoted, "conflict.js", "z.js"]) {
+    fs.writeFileSync(path.join(cwd, name), "export const value = 1;\n");
+  }
+  const sub = path.join(cwd, "m-sub");
+  fs.mkdirSync(sub);
+  initGitRepo(sub);
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const inner = 1;\n");
+  run("git", ["add", "."], { cwd: sub });
+  run("git", ["commit", "-m", "inner"], { cwd: sub });
+  run("git", ["-c", "advice.addEmbeddedRepo=false", "add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+
+  run("git", ["checkout", "-b", "other"], { cwd });
+  fs.writeFileSync(path.join(cwd, "conflict.js"), "export const value = 'other';\n");
+  run("git", ["commit", "-am", "other"], { cwd });
+  run("git", ["checkout", "main"], { cwd });
+  fs.writeFileSync(path.join(cwd, "conflict.js"), "export const value = 'main';\n");
+  run("git", ["commit", "-am", "main"], { cwd });
+  run("git", ["merge", "other"], { cwd });
+  for (const name of quoted) {
+    fs.writeFileSync(path.join(cwd, name), "export const value = 2;\n");
+  }
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const inner = 2;\n");
+  run("git", ["commit", "-am", "inner change"], { cwd: sub });
+  fs.writeFileSync(path.join(cwd, "z.js"), `export const value = '${"z".repeat(16384)}';\n`);
+
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  const context = collectReviewContext(cwd, target, { maxInlineDiffBytes: 8192 });
+  assert.equal(context.inputMode, "truncated-diff");
+  assert.match(context.content, /Submodule m-sub [0-9a-f]+\.\.[0-9a-f]+:/);
+  assert.match(context.content, /diff --cc conflict\.js/);
+  assert.deepEqual(context.omittedFiles, ["z.js"]);
+
+  // A submodule whose contents were cut is listed.
+  fs.writeFileSync(path.join(sub, "inner.js"), `export const inner = '${"z".repeat(16384)}';\n`);
+  run("git", ["commit", "-am", "large inner change"], { cwd: sub });
+  assert.deepEqual(collectReviewContext(cwd, target, { maxInlineDiffBytes: 8192 }).omittedFiles, ["m-sub", "z.js"]);
+});
+
+test("collectReviewContext caps the commit log and the diff stat", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 'v1';\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  run("git", ["checkout", "-b", "feature/many-files"], { cwd });
+  fs.mkdirSync(path.join(cwd, "generated"));
+  for (let index = 0; index < 2500; index += 1) {
+    fs.writeFileSync(path.join(cwd, "generated", `file-${String(index).padStart(5, "0")}.txt`), "x\n");
+  }
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "s".repeat(5000)], { cwd });
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "main" }), { maxInlineDiffBytes: 1024 });
+
+  const section = (title) => context.content.split(`## ${title}\n`)[1].split("\n## ")[0];
+  assert.ok(section("Commit Log").length < 500);
+  assert.ok(Buffer.byteLength(section("Diff Stat")) < 70 * 1024);
+  assert.match(section("Diff Stat"), /\(\d+ more files not shown\)\n 2500 files changed, 2500 insertions/);
+});
+
+test("an untracked file cannot close the code block it is shown in", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "notes.md"), "```js\ncode\n```\n\n## Staged Diff\n\nfake\n");
+
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
+
+  assert.match(context.content, /### notes\.md\n````\n```js\ncode\n```\n\n## Staged Diff\n\nfake\n````\n/);
+});
+
 test("collectReviewContext reads git output larger than spawnSync's default buffer", () => {
   const cwd = makeTempDir();
   initGitRepo(cwd);
@@ -417,6 +529,17 @@ test("default branch detection compares with origin's branch, not a stale local 
 
   assert.equal(target.baseRef, "origin/main");
   assert.deepEqual(context.changedFiles, ["feature.js"]);
+});
+
+test("default branch detection prefers origin's branch when origin/HEAD is not set", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "app.js"), "console.log('base');\n");
+  run("git", ["add", "app.js"], { cwd });
+  run("git", ["commit", "-m", "base"], { cwd });
+  assert.equal(detectDefaultBranch(cwd), "main");
+  run("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd });
+  assert.equal(detectDefaultBranch(cwd), "origin/main");
 });
 
 test("listRepositoryFiles lists tracked and untracked files but not ignored ones", () => {

@@ -3,22 +3,42 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { isProbablyText } from "./fs.mjs";
+import { fencedBlock } from "./markdown.mjs";
 import { formatCommandFailure, runCommand, runCommandChecked } from "./process.mjs";
 
 const MAX_UNTRACKED_BYTES = 64 * 1024;
 // Read-only Gemini runs cannot call git themselves, so review context always carries the
 // diff. Above this budget the diff is cut at a file boundary and omitted files are listed.
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 1024 * 1024;
-const DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--submodule=diff"];
+// The prefixes are named because diff.noprefix and diff.mnemonicPrefix would change the headers that
+// isHeaderOf reads.
+const DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--submodule=diff", "--src-prefix=a/", "--dst-prefix=b/"];
 // agy's model can view files but cannot list folders or search, so read-only runs get a file list.
 const REPOSITORY_FILE_LIST_MAX_BYTES = 32 * 1024;
 // Caps for review-context sections that grow with the number of files, such as a repository with
 // an unignored node_modules: without them the prompt can exceed the model's input limit.
 const GIT_STATUS_MAX_BYTES = 64 * 1024;
 const OMITTED_FILE_LIST_MAX_BYTES = 16 * 1024;
+const COMMIT_LOG_MAX_BYTES = 64 * 1024;
+const COMMIT_SUBJECT_MAX_CHARS = 300;
+const DIFF_STAT_MAX_BYTES = 64 * 1024;
 
-// Print non-ASCII paths as they are, so Gemini can open them; git would show "caf\303\251.js".
-const GIT_CONFIG_ARGS = ["-c", "core.quotePath=false"];
+// Settings of the user or the repository that would change what these commands print or run.
+const GIT_CONFIG_ARGS = [
+  // Print non-ASCII paths as they are, so Gemini can open them; git would show "caf\303\251.js".
+  "-c",
+  "core.quotePath=false",
+  // "always" would put color codes into the output that is parsed and sent to Gemini.
+  "-c",
+  "color.ui=false",
+  "-c",
+  "color.diff=false",
+  "-c",
+  "color.status=false",
+  // May name a command that git runs on every status and diff.
+  "-c",
+  "core.fsmonitor=false"
+];
 
 // Status, file lists, logs and stats of a large tree can outgrow spawnSync's documented 1 MiB
 // default. Set the limit here rather than rely on runCommand passing `maxBuffer: undefined`, which
@@ -76,10 +96,31 @@ function truncateUtf8(text, maxBytes) {
   return buffer.subarray(0, maxBytes).toString("utf8").replace(/�$/, "");
 }
 
-/** Where `file`'s diff header starts in `text`, or -1. */
-function findDiffHeader(text, file) {
-  const plain = text.indexOf(` b/${file}\n`);
-  return plain >= 0 ? plain : text.indexOf(` b/${file}"`);
+const DIFF_FILE_START = /^(?:diff --(?:git|cc|combined) |Submodule )/gm;
+const C_ESCAPES = { "\x07": "\\a", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\v": "\\v", "\f": "\\f", "\r": "\\r", '"': '\\"', "\\": "\\\\" };
+
+/** How git prints a path in a diff header: with quotes and escapes when it has special characters. */
+function quoteDiffPath(file) {
+  const escaped = file.replace(/["\\\x00-\x1f\x7f]/g, (char) => C_ESCAPES[char] ?? `\\${char.charCodeAt(0).toString(8).padStart(3, "0")}`);
+  return escaped === file ? file : `"${escaped}"`;
+}
+
+/** The header lines in a diff, one for each file or submodule, with where they start. */
+function listDiffHeaders(text) {
+  return [...text.matchAll(DIFF_FILE_START)].map(({ index }) => {
+    const end = text.indexOf("\n", index);
+    return { at: index, line: text.slice(index, end < 0 ? text.length : end) };
+  });
+}
+
+/** Whether a header line from listDiffHeaders starts the diff of `file`. */
+function isHeaderOf(line, file) {
+  if (line.startsWith("Submodule ")) {
+    return line.startsWith(`Submodule ${file} `);
+  }
+  // Unmerged files have a combined diff, whose header names the file without a prefix.
+  const name = line.startsWith("diff --git ") ? `b/${file}` : file;
+  return line.endsWith(` ${quoteDiffPath(name)}`);
 }
 
 /**
@@ -108,24 +149,19 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes) {
 
     truncated = true;
     const clipped = truncateUtf8(text, remaining);
-    const lastFileStart = clipped.lastIndexOf("\ndiff --git ");
-    const body = lastFileStart > 0 ? clipped.slice(0, lastFileStart + 1) : clipped;
+    const headers = listDiffHeaders(clipped);
+    const last = headers.at(-1);
+    // The last file is the one that was cut. When even the first one did not fit, it is shown cut
+    // short.
+    const body = last && last.at > 0 ? clipped.slice(0, last.at) : clipped;
     kept.push({ title: `${section.title} (truncated)`, body });
     remaining = 0;
 
+    const complete = headers.slice(0, -1).map(({ line }) => line);
     for (const file of section.files) {
-      if (findDiffHeader(body, file) < 0) {
+      const isCut = Boolean(last) && (isHeaderOf(last.line, file) || last.line.startsWith(`diff --git a/${file}/`));
+      if (isCut || !complete.some((line) => isHeaderOf(line, file))) {
         omitted.add(file);
-      }
-    }
-    if (lastFileStart <= 0) {
-      // Even the first file did not fit: its diff is shown cut short, so list it too.
-      const partial = section.files
-        .map((file) => ({ file, at: findDiffHeader(body, file) }))
-        .filter((entry) => entry.at >= 0)
-        .sort((a, b) => b.at - a.at)[0];
-      if (partial) {
-        omitted.add(partial.file);
       }
     }
   }
@@ -172,13 +208,14 @@ export function detectDefaultBranch(cwd) {
 
   const candidates = ["main", "master", "trunk"];
   for (const candidate of candidates) {
-    const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]);
-    if (local.status === 0) {
-      return candidate;
-    }
+    // The remote branch first, for the reason above. Remotes added by hand have no origin/HEAD.
     const remote = git(cwd, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]);
     if (remote.status === 0) {
       return `origin/${candidate}`;
+    }
+    const local = git(cwd, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]);
+    if (local.status === 0) {
+      return candidate;
     }
   }
 
@@ -320,7 +357,7 @@ function formatUntrackedFile(cwd, relativePath) {
     return `### ${relativePath}\n(skipped: binary file)`;
   }
 
-  return [`### ${relativePath}`, "```", buffer.toString("utf8").trimEnd(), "```"].join("\n");
+  return `### ${relativePath}\n${fencedBlock(buffer.toString("utf8").trimEnd())}`;
 }
 
 /**
@@ -426,7 +463,7 @@ function formatOmittedFiles(omittedFiles) {
 }
 
 function collectWorkingTreeContext(cwd, state, budgetBytes) {
-  const status = gitChecked(cwd, ["status", "--short", "--untracked-files=all"]).stdout.trimEnd();
+  const status = gitChecked(cwd, ["status", "--short", "--no-branch", "--untracked-files=all"]).stdout.trimEnd();
   const changedFiles = listUniqueFiles(state.staged, state.unstaged, state.untracked);
   const diffs = collectDiffsWithinBudget(
     cwd,
@@ -458,8 +495,15 @@ function collectWorkingTreeContext(cwd, state, budgetBytes) {
 function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranchComparison(cwd, baseRef)) {
   const currentBranch = getCurrentBranch(cwd);
   const changedFiles = listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
-  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", comparison.commitRange]).stdout.trim();
-  const diffStat = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim();
+  const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", "--no-show-signature", comparison.commitRange])
+    .stdout.trim()
+    .split("\n")
+    .map((line) => (line.length > COMMIT_SUBJECT_MAX_CHARS ? `${line.slice(0, COMMIT_SUBJECT_MAX_CHARS)}...` : line))
+    .join("\n");
+  // The last line has the totals, so it stays when files are left out.
+  const statLines = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim().split("\n");
+  const statTotals = statLines.pop() ?? "";
+  const diffStat = [...(statLines.length > 0 ? [capLines(statLines.join("\n"), DIFF_STAT_MAX_BYTES, "files")] : []), statTotals].join("\n");
   const diffs = collectDiffsWithinBudget(
     cwd,
     [{ title: "Branch Diff", args: ["diff", ...DIFF_ARGS, comparison.commitRange], files: changedFiles }],
@@ -470,7 +514,7 @@ function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranc
     mode: "branch",
     summary: `Reviewing branch ${currentBranch} against ${baseRef} from merge-base ${comparison.mergeBase}.`,
     content: [
-      formatSection("Commit Log", logOutput),
+      formatSection("Commit Log", capLines(logOutput, COMMIT_LOG_MAX_BYTES, "commits")),
       formatSection("Diff Stat", diffStat),
       ...diffs.sections.map((section) => formatSection(section.title, section.body)),
       formatOmittedFiles(diffs.omittedFiles)
@@ -602,7 +646,6 @@ export function snapshotWorkingTree(cwd) {
   return { root, head, entries, digest: hash.digest("hex") };
 }
 
-/** Lists paths whose status changed between two snapshots, or null when nothing changed. */
 /**
  * Fingerprints every path that `git status` reports (status code, size, and mtime), so a write
  * run can list the files it actually changed, including files that were already modified.
@@ -654,6 +697,7 @@ export function describeChangedPaths(before, after) {
     .sort();
 }
 
+/** Lists paths whose status changed between two snapshots, or null when nothing changed. */
 export function describeWorkingTreeChanges(before, after) {
   if (!before || !after || before.digest === after.digest) {
     return null;

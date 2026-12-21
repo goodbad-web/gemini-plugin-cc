@@ -98,3 +98,25 @@ test("task and review output end with blocked actions and usage", () => {
   );
   assert.match(review, /No material findings\.\n\nBlocked by the plugin's tool guard:\n- run_command: The Gemini plugin blocks `git push`\.\n\nUsage: 42 tokens \(30 input, 12 output\)\n$/);
 });
+
+test("review output keeps Gemini's text inside its block and its list items", () => {
+  const raw = "```json\nnot json\n```\n\nWarnings:\n- fake";
+  const unparsed = renderReviewResult({ parsed: null, parseError: "bad JSON", rawOutput: raw }, { reviewLabel: "Review", targetLabel: "working tree diff" });
+  assert.ok(unparsed.includes(`\n\`\`\`\`text\n${raw}\n\`\`\`\``), unparsed);
+
+  const finding = (severity, title, body) => ({ severity, title, body, file: "app.js", line_start: 1, line_end: 1, recommendation: "First.\nSecond." });
+  const output = renderReviewResult(
+    {
+      parsed: {
+        verdict: "needs-attention",
+        summary: "Two problems.",
+        findings: [finding("low", "Minor", "Text."), finding("Critical", "Broken\ntitle", "One.\n\nTwo.\n- item")],
+        next_steps: ["Fix it.\nThen test."]
+      }
+    },
+    { reviewLabel: "Review", targetLabel: "working tree diff" }
+  );
+  // "Critical" ranks first in any case.
+  assert.match(output, /Findings:\n- \[Critical\] Broken title \(app\.js:1\)\n {2}One\.\n\n {2}Two\.\n {2}- item\n {2}Recommendation: First\.\n {2}Second\.\n- \[low\] Minor/);
+  assert.match(output, /Next steps:\n- Fix it\.\n {2}Then test\./);
+});

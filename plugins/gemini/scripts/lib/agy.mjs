@@ -45,7 +45,7 @@ import {
   WRITABLE_CACHES
 } from "./agy-guard.mjs";
 import { readJsonFile } from "./fs.mjs";
-import { binaryAvailable, runCommand, terminateProcessTree } from "./process.mjs";
+import { binaryAvailable, LAUNCHER_PID_ENV, runCommand, terminateProcessTree } from "./process.mjs";
 import {
   clearQuotaRecord,
   describeReset,
@@ -822,6 +822,9 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
   }
 
   const diagnostics = [resultError, stderr, ...nonJsonLines].join("\n");
+  if (signal && !FORWARDED_SIGNALS.includes(signal)) {
+    return { kind: "killed", message: `agy was killed by ${signal} before it finished, for example because the system ran out of memory or agy crashed.` };
+  }
   if (signal || status === "CANCELED" || status === "INTERRUPTED") {
     return { kind: "cancelled", message: `Gemini was stopped${signal ? ` (${signal})` : ""}.` };
   }
@@ -932,8 +935,47 @@ function sleepSync(ms) {
 }
 
 /**
+ * Stops a run's process group from the process that started it: SIGTERM, then SIGKILL once the grace
+ * period is over. It also works after the runner has exited, when only processes that agy left
+ * behind are in the group. It does not block the event loop, which has to reap the runner: a
+ * zombie runner would keep the group looking alive for the whole grace period.
+ */
+async function stopRunGroup(child, graceMs) {
+  const pid = child.pid;
+  if (!Number.isInteger(pid)) {
+    return;
+  }
+  if (process.platform === "win32") {
+    if (child.exitCode === null && child.signalCode === null) {
+      terminateProcessTree(pid);
+    }
+    return;
+  }
+  if (!processGroupAlive(pid)) {
+    return;
+  }
+  const signalGroup = (signal) => {
+    try {
+      process.kill(-pid, signal);
+    } catch {
+      // The group is gone, or it only holds processes that are exiting.
+    }
+  };
+  signalGroup("SIGTERM");
+  const deadline = Date.now() + graceMs;
+  while (processGroupAlive(pid)) {
+    if (Date.now() >= deadline) {
+      signalGroup("SIGKILL");
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+/**
  * Stops an agy process group led by the plugin's runner, escalating to SIGKILL after a
- * grace period so a run that ignores SIGTERM cannot keep working unsupervised.
+ * grace period so a run that ignores SIGTERM cannot keep working unsupervised. It blocks, for
+ * commands and hooks that stop another process's run.
  */
 export function terminateAgyProcessTree(pid, options = {}) {
   if (!Number.isFinite(pid)) {
@@ -961,6 +1003,14 @@ export function terminateAgyProcessTree(pid, options = {}) {
 
 const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
 const SIGNAL_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
+// How long output may stay open once agy and its process group are gone.
+const OUTPUT_DRAIN_MS = 1000;
+
+/** The signal behind an exit code of 128 + n, which agy-runner.mjs reports when a signal ended agy. */
+function signalFromExitCode(exitCode) {
+  const entry = Object.entries(os.constants.signals).find(([, number]) => exitCode === 128 + number);
+  return entry ? /** @type {NodeJS.Signals} */ (entry[0]) : null;
+}
 
 function buildStdinMessage(prompt) {
   return `${JSON.stringify({ event: "user", message: { content: prompt } })}\n`;
@@ -1203,7 +1253,7 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   const isWindows = process.platform === "win32";
   const child = spawn(process.execPath, [RUNNER_SCRIPT, availability.path, ...args], {
     cwd,
-    env: guard ? { ...env, [GUARD_DIR_ENV]: guard.directory } : env,
+    env: { ...env, [LAUNCHER_PID_ENV]: String(process.pid), ...(guard ? { [GUARD_DIR_ENV]: guard.directory } : {}) },
     stdio: ["pipe", "pipe", "pipe"],
     detached: !isWindows,
     windowsHide: true
@@ -1219,27 +1269,37 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
     emitProgress(onProgress, `agy process started (pid ${child.pid}).`, null, { childPid: child.pid });
   }
 
+  /** @type {Promise<void> | null} */
+  let stopping = null;
   const stopChild = () => {
-    if (Number.isFinite(child.pid) && child.exitCode === null && child.signalCode === null) {
-      try {
-        terminateAgyProcessTree(child.pid, { graceMs: options.terminateGraceMs ?? TERMINATE_GRACE_MS });
-      } catch {
+    stopping ??= stopRunGroup(child, options.terminateGraceMs ?? TERMINATE_GRACE_MS)
+      .catch(() => {
         // The process may already be gone.
-      }
-    }
+      })
+      .finally(() => {
+        stopping = null;
+      });
+    return stopping;
   };
 
+  // Set when this process was told to stop: it then exits without recording a result, because
+  // whoever sent the signal has recorded one, such as "cancelled".
+  let exiting = false;
   const signalHandlers = new Map();
   for (const signal of FORWARDED_SIGNALS) {
     const handler = () => {
-      stopChild();
-      process.exit(SIGNAL_EXIT_CODES[signal] ?? 1);
+      if (exiting) {
+        return;
+      }
+      exiting = true;
+      void stopChild().then(() => process.exit(SIGNAL_EXIT_CODES[signal] ?? 1));
     };
     signalHandlers.set(signal, handler);
     process.on(signal, handler);
   }
+  let groupStopped = false;
   const exitHandler = () => {
-    if (Number.isFinite(child.pid) && child.exitCode === null && child.signalCode === null && !isWindows) {
+    if (Number.isInteger(child.pid) && !groupStopped && !isWindows) {
       try {
         process.kill(-child.pid, "SIGKILL");
       } catch {
@@ -1258,7 +1318,7 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   if (Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
     timeout = setTimeout(() => {
       timedOut = true;
-      stopChild();
+      void stopChild();
     }, options.timeoutMs);
     timeout.unref?.();
   }
@@ -1291,18 +1351,18 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
       if (!guard.isLoaded()) {
         guardNotLoaded = true;
         emitProgress(onProgress, "agy did not load the plugin's tool guard; stopping the run.", "failed");
-        stopChild();
+        void stopChild();
         return;
       }
     }
     if (guard.workspaceHooksChanged()) {
       workspaceHooksChanged = true;
       emitProgress(onProgress, "The repository's .agents/hooks.json changed; stopping the run.", "failed");
-      stopChild();
+      void stopChild();
     } else if (!guard.isIntact()) {
       guardTampered = true;
       emitProgress(onProgress, "The plugin's tool guard settings changed; stopping the run.", "failed");
-      stopChild();
+      void stopChild();
     }
   });
 
@@ -1311,15 +1371,29 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   });
   child.stdin.end(buildStdinMessage(prompt));
 
+  /** @type {{ exitCode: number | null, signal: NodeJS.Signals | null }} */
   const { exitCode, signal } = await new Promise((resolve) => {
     child.once("error", (error) => {
       spawnError = error;
       resolve({ exitCode: null, signal: null });
     });
-    child.once("close", (code, closeSignal) => {
-      resolve({ exitCode: code, signal: closeSignal });
+    child.once("exit", async () => {
+      // A server or background command that agy started must not go on unsupervised, or keep this
+      // run open through the output it inherited.
+      await stopChild();
+      await new Promise((drained) => setTimeout(drained, OUTPUT_DRAIN_MS).unref());
+      child.stdout.destroy();
+      child.stderr.destroy();
+    });
+    child.once("close", async (code, closeSignal) => {
+      await stopChild();
+      resolve({ exitCode: code, signal: closeSignal ?? signalFromExitCode(code) });
     });
   });
+  groupStopped = true;
+  if (exiting) {
+    await new Promise(() => {});
+  }
 
   if (timeout) {
     clearTimeout(timeout);

@@ -59,6 +59,9 @@ function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
 }
 
+/** Tells agy-runner.mjs which process started it. */
+export const LAUNCHER_PID_ENV = "GEMINI_COMPANION_LAUNCHER_PID";
+
 export function terminateProcessTree(pid, options = {}) {
   if (!Number.isFinite(pid)) {
     return { attempted: false, delivered: false, method: null };

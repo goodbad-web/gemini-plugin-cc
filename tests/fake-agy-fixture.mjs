@@ -63,6 +63,10 @@ export const FAKE_MODELS = [
  * - "web-fetch": fetches a URL with read_url_content.
  * - "partial-json-error": starts a JSON answer, then fails the turn.
  * - "delayed": waits two seconds before it answers like "ok".
+ * - "leaves-child": answers like "ok", but leaves a child behind that ignores SIGTERM and holds
+ *   stdout. Its pid is in the state as `leftoverPid`.
+ * - "leaves-daemon": like "leaves-child", but the child leads a process group of its own.
+ * - "killed": dies from SIGKILL before it answers.
  * - "early-settings": reports agy 1.5.21, which offers --settings.
  * - "no-models": fails `agy models`, as without a connection.
  * - "gemini-4": reports agy 1.5.24, offers --settings, and lists Gemini 4 models first.
@@ -371,6 +375,20 @@ if (BEHAVIOR === "forbidden-tools") {
 
 if (BEHAVIOR === "delayed" && !prompt.includes("Reply with exactly the word OK")) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2000);
+}
+
+if (BEHAVIOR === "leaves-child" || BEHAVIOR === "leaves-daemon") {
+  const leftover = require("node:child_process").spawn(
+    process.execPath,
+    ["-e", "process.on('SIGTERM', () => {}); setTimeout(() => {}, 20000);"],
+    { stdio: ["ignore", "inherit", "inherit"], detached: BEHAVIOR === "leaves-daemon" }
+  );
+  leftover.unref();
+  saveState({ ...loadState(), leftoverPid: leftover.pid });
+}
+
+if (BEHAVIOR === "killed") {
+  process.kill(process.pid, "SIGKILL");
 }
 
 if (BEHAVIOR.startsWith("guard-crash")) {

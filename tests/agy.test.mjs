@@ -42,6 +42,19 @@ function setupFake(behavior = "ok") {
   return { binDir, env: buildEnv(binDir) };
 }
 
+async function waitUntilGone(pid, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    assert.ok(Date.now() < deadline, `process ${pid} is still running`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
 test("read-only args stream JSON without skipping permissions", () => {
   assert.deepEqual(buildAgyArgs({ write: false, sandbox: true }), [
     "--input-format",
@@ -487,6 +500,43 @@ test("runAgyTurn stops agy at the timeout", async () => {
   const result = await runAgyTurn(binDir, { prompt: "slow", env, timeoutMs: 500, terminateGraceMs: 500 });
   assert.equal(result.error.kind, "timeout");
   assert.ok(Date.now() - started < 10000);
+});
+
+test("runAgyTurn stops what agy leaves behind instead of waiting for it", { skip: process.platform === "win32" }, async () => {
+  const { binDir, env } = setupFake("leaves-child");
+  const started = Date.now();
+  const result = await runAgyTurn(makeTempDir(), { prompt: "hello", env, terminateGraceMs: 300 });
+  assert.equal(result.status, 0, result.error?.message);
+  assert.equal(result.exitCode, 0);
+  assert.ok(Date.now() - started < 10000, "the run must not wait for the leftover process");
+  const { leftoverPid } = readFakeAgyState(binDir);
+  assert.ok(Number.isInteger(leftoverPid));
+  await waitUntilGone(leftoverPid);
+});
+
+test("runAgyTurn does not wait for a daemon that holds agy's output open", { skip: process.platform === "win32" }, async () => {
+  const { binDir, env } = setupFake("leaves-daemon");
+  const started = Date.now();
+  const result = await runAgyTurn(makeTempDir(), { prompt: "hello", env, terminateGraceMs: 300 });
+  assert.equal(result.status, 0, result.error?.message);
+  assert.ok(Date.now() - started < 10000, "the run must not wait for the daemon");
+  process.kill(readFakeAgyState(binDir).leftoverPid, "SIGKILL");
+});
+
+test("stopping a run does not block for the whole grace period when agy exits at once", { skip: process.platform === "win32" }, async () => {
+  const { env } = setupFake("slow-task");
+  const started = Date.now();
+  const result = await runAgyTurn(makeTempDir(), { prompt: "slow", env, timeoutMs: 1000, terminateGraceMs: 20000 });
+  assert.equal(result.error.kind, "timeout");
+  assert.ok(Date.now() - started < 15000, "an exited group must end the wait");
+});
+
+test("runAgyTurn names the signal that killed agy", { skip: process.platform === "win32" }, async () => {
+  const { env } = setupFake("killed");
+  const result = await runAgyTurn(makeTempDir(), { prompt: "hello", env });
+  assert.equal(result.signal, "SIGKILL");
+  assert.equal(result.error.kind, "killed");
+  assert.match(result.error.message, /SIGKILL/);
 });
 
 test("getAgyAuthStatus verifies the sign-in with one read-only prompt", async () => {

@@ -101,7 +101,9 @@ function readHeredoc(text, start, { delimiter, stripTabs }, inParentheses) {
     }
     line = end + 1;
   }
-  return { value: text.slice(start), end: text.length };
+  // Without its delimiter it is none, as in `$((1 << 3))`, or its text runs on to the end. Either way
+  // it is read with what follows.
+  return { value: "", end: start };
 }
 
 /**

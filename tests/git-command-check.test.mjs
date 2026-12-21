@@ -153,6 +153,9 @@ test("quotes in here-documents and comments do not hide the commands after them"
     ["bash <<EOF\ngit push\nEOF", "git push"],
     ["bash <<EOF\nit's\ngit push", "git push"],
     ["echo $((1 << 2))\ngit push", "git push"],
+    // A shift starts no here-document.
+    ['out="$(\n  n=$((1 << 3))\n  echo "$n"\n)"; git -C "my dir" push', "git push"],
+    ['out="$(\n  ((n = 1 << 3))\n  cat <<EOF\nit\'s\nEOF\n)"; git -C "my dir" push', "git push"],
     ["ls # ; git push", "git push"],
     ["git <#log push", "git push"]
   ]) {

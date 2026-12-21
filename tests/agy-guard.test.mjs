@@ -20,6 +20,8 @@ import {
   isGuardLocationProtected,
   isInside,
   readDenials,
+  recordCheck,
+  recordDenial,
   removeGuardDirectory,
   WORKSPACE_HOOKS_CHANGED_REASON,
   workspaceHooksDigest
@@ -485,6 +487,33 @@ test("a FIFO at the repository's agy hooks counts as a change and does not block
     timeout: 10000
   });
   assert.equal(digest.stdout, "unreadable");
+});
+
+test("FIFOs in place of the guard's records block neither the hook nor the companion", skipOnWindows, () => {
+  const guardDir = makeTempDir();
+  recordCheck(guardDir);
+  recordDenial(guardDir, "write_file", "first");
+  recordDenial(guardDir, "run_command", "second");
+  assert.deepEqual(readDenials(guardDir), [
+    { toolName: "write_file", reason: "first" },
+    { toolName: "run_command", reason: "second" }
+  ]);
+  for (const name of ["denials.jsonl", "checked"]) {
+    fs.rmSync(path.join(guardDir, name));
+    execFileSync("mkfifo", [path.join(guardDir, name)]);
+  }
+
+  // In a process of its own, so that a hang fails the test instead of stopping the suite.
+  const module = new URL("../plugins/gemini/scripts/lib/agy-guard.mjs", import.meta.url).href;
+  const script = `
+    const guard = await import(${JSON.stringify(module)});
+    const outcome = (action) => { try { return action() ?? null; } catch { return "refused"; } };
+    const dir = ${JSON.stringify(guardDir)};
+    console.log(JSON.stringify([outcome(() => guard.readDenials(dir)), outcome(() => guard.recordDenial(dir, "x", "y")), outcome(() => guard.recordCheck(dir))]));
+  `;
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 20000 });
+  assert.equal(result.error, undefined);
+  assert.deepEqual(JSON.parse(result.stdout), [null, "refused", "refused"]);
 });
 
 test("the guard blocks every tool call once the repository's agy hooks change", () => {

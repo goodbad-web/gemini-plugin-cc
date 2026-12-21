@@ -1,8 +1,9 @@
 /**
  * What the stop-time review gate remembers for each Claude session: how many stops in a row it
  * blocked, and where HEAD was when the last stop went through (`head`, `headAt`), so that commits
- * made since then are reviewed too.
+ * made since then are reviewed too. `head` is null when there was no commit yet.
  */
+import { getHeadCommit } from "./git.mjs";
 import { readStateFile, updateStateFile } from "./state.mjs";
 
 const GATE_STATE_FILE = "review-gate.json";
@@ -25,4 +26,9 @@ export function updateGateSession(workspaceRoot, sessionKey, patch) {
     data.sessions = Object.fromEntries(recent);
     data.sessions[sessionKey] = { ...data.sessions[sessionKey], ...patch, updatedAt: now };
   });
+}
+
+/** Gives the gate a commit to compare with at the end of the session's current turn. */
+export function recordReviewBaseline(cwd, workspaceRoot, sessionKey) {
+  updateGateSession(workspaceRoot, sessionKey, { head: getHeadCommit(cwd), headAt: Date.now() });
 }

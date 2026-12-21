@@ -4,9 +4,8 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { readStdin } from "./lib/fs.mjs";
-import { getHeadCommit } from "./lib/git.mjs";
 import { stopJobProcesses } from "./lib/job-control.mjs";
-import { readGateSession, updateGateSession } from "./lib/review-gate-state.mjs";
+import { readGateSession, recordReviewBaseline } from "./lib/review-gate-state.mjs";
 import { getConfig, isActiveJob, loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -85,14 +84,14 @@ function cleanupSessionJobs(cwd, sessionId) {
   // record is gone.
   stopJobProcesses(activeJobs, { graceMs: STOP_GRACE_MS });
 
-  const activeIds = new Set(activeJobs.map((job) => job.id));
+  const stoppedIds = new Set(activeJobs.map((job) => job.id));
   updateState(workspaceRoot, (next) => {
-    next.jobs = next.jobs.filter((job) => !activeIds.has(job.id));
+    // A job that finished in the meantime stays, like the other finished ones.
+    next.jobs = next.jobs.filter((job) => !(stoppedIds.has(job.id) && isActiveJob(job)));
   });
 }
 
-/** Gives the review gate a commit to compare with at the end of the session's first turn. */
-function recordReviewBaseline(cwd, sessionId) {
+function startReviewGateSession(cwd, sessionId) {
   if (!sessionId) {
     return;
   }
@@ -101,17 +100,14 @@ function recordReviewBaseline(cwd, sessionId) {
   if (!getConfig(workspaceRoot).stopReviewGate || readGateSession(workspaceRoot, sessionId)) {
     return;
   }
-  const head = getHeadCommit(cwd);
-  if (head) {
-    updateGateSession(workspaceRoot, sessionId, { head, headAt: Date.now() });
-  }
+  recordReviewBaseline(cwd, workspaceRoot, sessionId);
 }
 
 function handleSessionStart(input) {
   appendEnvVar(SESSION_ID_ENV, input.session_id);
   // Never export CLAUDE_PLUGIN_DATA itself: that would redirect other plugins' Bash calls here.
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
-  recordReviewBaseline(input.cwd || process.cwd(), input.session_id);
+  startReviewGateSession(input.cwd || process.cwd(), input.session_id);
 }
 
 function handleSessionEnd(input) {

@@ -202,8 +202,8 @@ function missingPathReason(toolName) {
 }
 
 /**
- * Reads a small regular file. Throws for anything else: reading a FIFO that a sandboxed command put
- * there would block forever, in the hook as in the companion.
+ * Reads a small regular file. Throws for anything else: reading a FIFO that a command of the run
+ * put there would block forever, in the hook as in the companion.
  */
 function readRegularFile(file) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
@@ -443,13 +443,27 @@ function comparePaths(left, right) {
   return Buffer.compare(Buffer.from(left), Buffer.from(right));
 }
 
+/** Appends to a regular file, which it creates. Throws for anything else, see `readRegularFile`. */
+function appendToRegularFile(file, text) {
+  const { O_WRONLY, O_APPEND, O_CREAT, O_NONBLOCK } = fs.constants;
+  const fd = fs.openSync(file, O_WRONLY | O_APPEND | O_CREAT | (O_NONBLOCK ?? 0), 0o600);
+  try {
+    if (!fs.fstatSync(fd).isFile()) {
+      throw new Error(`${file} is not a regular file.`);
+    }
+    fs.writeFileSync(fd, text, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function recordDenial(guardDir, toolName, reason) {
-  fs.appendFileSync(path.join(guardDir, DENIAL_LOG), `${JSON.stringify({ toolName, reason })}\n`, "utf8");
+  appendToRegularFile(path.join(guardDir, DENIAL_LOG), `${JSON.stringify({ toolName, reason })}\n`);
 }
 
 /** Notes that the hook was asked about a tool call, see `hasChecked` in createAgyGuard. */
 export function recordCheck(guardDir) {
-  fs.writeFileSync(path.join(guardDir, CHECKED_MARKER), "");
+  appendToRegularFile(path.join(guardDir, CHECKED_MARKER), "");
 }
 
 /** True for tools whose calls agy must put to the guard: they touch files or run commands. */
@@ -461,7 +475,7 @@ export function isGuardedTool(toolName) {
 export function readDenials(guardDir) {
   let text = "";
   try {
-    text = fs.readFileSync(path.join(guardDir, DENIAL_LOG), "utf8");
+    text = readRegularFile(path.join(guardDir, DENIAL_LOG)).toString("utf8");
   } catch {
     return null;
   }

@@ -1440,6 +1440,38 @@ test("session end stops running jobs of the ending session, drops their records,
   );
 });
 
+test("session end keeps a job that finishes while it is being stopped", { skip: process.platform === "win32" }, async () => {
+  const repo = makeRepo();
+  const { env } = setupFake();
+  const ready = path.join(makeTempDir(), "ready");
+  // Stands for a worker and its Gemini that record a result when the signal arrives.
+  const worker = spawn(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import fs from "node:fs";
+       import { upsertJob } from ${JSON.stringify(new URL("../plugins/gemini/scripts/lib/state.mjs", import.meta.url).href)};
+       process.on("SIGTERM", () => { upsertJob(${JSON.stringify(repo)}, { id: "task-late", status: "completed" }); process.exit(0); });
+       setInterval(() => {}, 1000);
+       fs.writeFileSync(${JSON.stringify(ready)}, "");`
+    ],
+    { detached: true, stdio: "ignore" }
+  );
+  try {
+    await waitFor(() => fs.existsSync(ready));
+    const running = { status: "running", sessionId: "ending-session", jobClass: "task" };
+    upsertJob(repo, { ...running, id: "task-late", geminiPid: worker.pid });
+    upsertJob(repo, { ...running, id: "task-stopped" });
+    const input = JSON.stringify({ hook_event_name: "SessionEnd", session_id: "ending-session", cwd: repo });
+    const ended = run("node", [SESSION_HOOK, "SessionEnd"], { cwd: repo, env, input });
+    assert.equal(ended.status, 0, ended.stderr);
+    assert.deepEqual(listJobs(repo).map(({ id, status }) => [id, status]), [["task-late", "completed"]]);
+  } finally {
+    worker.kill("SIGKILL");
+  }
+});
+
 test("stop hook reviews the working tree and blocks on findings when the gate is enabled", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake("stop-block");
@@ -1525,6 +1557,38 @@ test("the review gate also reviews what was committed since the last stop it let
   // Another branch with older commits is no new work.
   run("git", ["checkout", "-q", "-b", "old", "HEAD~1"], { cwd: repo });
   assert.doesNotMatch(stop(), /# Commits Since the Last Review\n/);
+});
+
+test("the review gate sees a repository's first commit, and commits made after it was enabled in a session", () => {
+  const commit = (repo, name) => {
+    fs.writeFileSync(path.join(repo, `${name}.js`), `export const marker = "${name}";\n`);
+    run("git", ["add", "."], { cwd: repo });
+    assert.equal(run("git", ["commit", "-m", `add ${name}`], { cwd: repo }).status, 0);
+  };
+
+  const empty = makeTempDir();
+  initGitRepo(empty);
+  const first = setupFake();
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: empty, env: first.env }).status, 0);
+  const input = JSON.stringify({ cwd: empty, session_id: "gate-session" });
+  assert.equal(run("node", [SESSION_HOOK, "SessionStart"], { cwd: empty, env: first.env, input }).status, 0);
+  commit(empty, "root");
+  stopHook(empty, first.env);
+  assert.match(lastInvocation(first.binDir).prompt, /# Commits Since the Last Review\n[\s\S]*add root\n[\s\S]*\+export const marker = "root";/);
+
+  // Without a SessionStart that found the gate on.
+  const repo = makeRepo();
+  commit(repo, "before");
+  const second = setupFake();
+  const env = buildEnv(second.binDir, { GEMINI_COMPANION_SESSION_ID: "gate-session" });
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  commit(repo, "after");
+  // Enabling it again does not skip what was committed since.
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  stopHook(repo, env);
+  const { prompt } = lastInvocation(second.binDir);
+  assert.match(prompt, /\+export const marker = "after";/);
+  assert.doesNotMatch(prompt, /\+export const marker = "before";/);
 });
 
 test("a stop that the review gate blocked keeps its commits in the next review", () => {

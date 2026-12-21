@@ -187,7 +187,7 @@ function emitLogEvent(onProgress, options = {}) {
 }
 
 export function parseAgyVersion(text) {
-  const match = String(text ?? "").match(/\b(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b/);
+  const match = String(text ?? "").match(/(?<![\d.])(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b/);
   return match ? match[1] : null;
 }
 
@@ -919,7 +919,11 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
     };
   }
 
-  const quotaLine = firstLineMatching(diagnostics, /quota|rate limit/i) ?? firstLineMatching(diagnostics, /RESOURCE_EXHAUSTED|\b429\b/i, BUSY_SERVER);
+  // An error over several lines, such as JSON, can carry the busy wording on another line than the
+  // status.
+  const quotaLine =
+    firstLineMatching(diagnostics, /quota|rate limit|exhausted your capacity|\bresets (?:in|after)\b/i) ??
+    (BUSY_SERVER.test(resultError) ? null : firstLineMatching(diagnostics, /RESOURCE_EXHAUSTED|\b429\b/i, BUSY_SERVER));
   if (quotaLine) {
     // agy counts quota per model group (all Gemini models share one), not per model.
     const detail = shorten(quotaLine, 240);

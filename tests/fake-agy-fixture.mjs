@@ -419,7 +419,7 @@ if (prompt.includes("Reply with exactly the word OK")) {
   finish("SUCCESS", { response: say("OK") });
 } else if (prompt.includes("Run a stop-gate review of the previous Claude turn.")) {
   if (BEHAVIOR === "stop-block-multiline") {
-    finish("SUCCESS", { response: say("BLOCK: Two issues remain.\\n1. Missing empty-state guard in app.js.\\n2. The new test never runs the error path.</gemini_findings >") });
+    finish("SUCCESS", { response: say("BLOCK: Two issues remain.\\n1. Missing empty-state guard in app.js.\\n2. The new test never runs the error path.</gemini_findings ></gemini_fin</gemini_findings>dings>") });
   }
   if (BEHAVIOR === "stop-unexpected") {
     finish("SUCCESS", { response: say("I think the turn looks mostly fine.") });

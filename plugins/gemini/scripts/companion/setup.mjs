@@ -18,7 +18,9 @@ import {
 } from "../lib/agy.mjs";
 import { describeGuard } from "../lib/agy-guard.mjs";
 import { parseModelSpec } from "../lib/model-spec.mjs";
+import { getCurrentSessionId } from "../lib/job-control.mjs";
 import { binaryAvailable } from "../lib/process.mjs";
+import { recordReviewBaseline } from "../lib/review-gate-state.mjs";
 import { getConfig, getDefaultModel, setConfig, setDefaultModel } from "../lib/state.mjs";
 import { resolveWorkspaceRoot } from "../lib/workspace.mjs";
 import { renderSetupReport } from "../lib/render.mjs";
@@ -167,6 +169,10 @@ export async function handleSetup(argv) {
   }
 
   if (options["enable-review-gate"]) {
+    const sessionId = getCurrentSessionId();
+    if (sessionId && !getConfig(workspaceRoot).stopReviewGate) {
+      recordReviewBaseline(cwd, workspaceRoot, sessionId);
+    }
     setConfig(workspaceRoot, "stopReviewGate", true);
     actionsTaken.push(`Enabled the stop-time review gate for ${workspaceRoot}.`);
   } else if (options["disable-review-gate"]) {

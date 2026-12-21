@@ -389,6 +389,9 @@ test("parseAgyVersion extracts semver from version output", () => {
   assert.equal(parseAgyVersion("agy 1.4.0-beta.1"), "1.4.0-beta.1");
   assert.equal(parseAgyVersion("agy 2.0"), "2.0");
   assert.equal(parseAgyVersion("nothing"), null);
+  // Not "4.10", which would count as newer than 1.5.22.
+  assert.equal(parseAgyVersion("v1.4.10"), "1.4.10");
+  assert.equal(parseAgyVersion("agy v1.6.1 (darwin)"), "1.6.1");
 });
 
 test("versionAtLeast orders prereleases before their release and trusts unknown formats", () => {
@@ -407,6 +410,8 @@ test("a busy server is not mistaken for a missing model or a used-up quota", () 
   assert.equal(kindOf("No capacity available for model gemini-4-neon on the server"), "capacity");
   // Limits of the account stay quota failures, whatever else the line says.
   assert.equal(kindOf("You have exhausted your capacity on this model. Your quota will reset after 2h."), "quota");
+  assert.equal(kindOf("429 RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h5m."), "quota");
+  assert.equal(kindOf('{\n  "code": 429,\n  "message": "The model is overloaded.",\n  "status": "RESOURCE_EXHAUSTED"\n}'), "capacity");
   assert.equal(kindOf("429 RESOURCE_EXHAUSTED"), "quota");
   assert.equal(kindOf("Error: model gemini-4-neon is not available for this account"), "model");
 });

@@ -303,7 +303,7 @@ function formatUntrackedFile(cwd, relativePath) {
   let fd = null;
   try {
     // O_NOFOLLOW closes the gap between lstat and open in which the file could become a symlink.
-    fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    fd = fs.openSync(absolutePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
     const opened = fs.fstatSync(fd);
     if (!opened.isFile() || opened.size > MAX_UNTRACKED_BYTES) {
       return `### ${relativePath}\n(skipped: changed while it was read)`;

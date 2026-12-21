@@ -66,6 +66,8 @@ export const FAKE_MODELS = [
  * - "leaves-child": answers like "ok", but leaves a child behind that ignores SIGTERM and holds
  *   stdout. Its pid is in the state as `leftoverPid`.
  * - "leaves-daemon": like "leaves-child", but the child leads a process group of its own.
+ * - "guard-unasked": runs the guard's PreInvocation hook, but reads a file without asking it.
+ * - "workspace-fifo": puts a FIFO at the repository's .agents/hooks.json, then goes on.
  * - "killed": dies from SIGKILL before it answers.
  * - "early-settings": reports agy 1.5.21, which offers --settings.
  * - "no-models": fails `agy models`, as without a connection.
@@ -248,7 +250,7 @@ function loadHooks() {
       }
     }
   }
-  return { preToolUse, preInvocation };
+  return { preToolUse: BEHAVIOR === "guard-unasked" ? [] : preToolUse, preInvocation };
 }
 
 const { preToolUse: hookHandlers, preInvocation } = loadHooks();
@@ -385,6 +387,19 @@ if (BEHAVIOR === "leaves-child" || BEHAVIOR === "leaves-daemon") {
   );
   leftover.unref();
   saveState({ ...loadState(), leftoverPid: leftover.pid });
+}
+
+if (BEHAVIOR === "guard-unasked") {
+  tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
+}
+
+if (BEHAVIOR === "workspace-fifo") {
+  tool("run_command", { CommandLine: "mkdir -p .agents && mkfifo .agents/hooks.json" }, () => {
+    fs.mkdirSync(".agents", { recursive: true });
+    execFileSync("mkfifo", [path.join(".agents", "hooks.json")]);
+    return "";
+  });
+  tool("view_file", { AbsolutePath: path.join(process.cwd(), "README.md") });
 }
 
 if (BEHAVIOR === "killed") {

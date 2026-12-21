@@ -597,6 +597,28 @@ test("a run stops when the repository's agy hooks appear during it", async () =>
   assert.match(result.error.message, /\.agents\/hooks\.json was created or changed/);
 });
 
+test("a FIFO in place of the repository's agy hooks stops the run instead of hanging it", { skip: process.platform === "win32" }, async () => {
+  const { env } = setupFake("workspace-fifo");
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const result = await runAgyTurn(cwd, { env, prompt: "Set up the project.", write: true, sandbox: false });
+  assert.equal(result.status, 1);
+  assert.equal(result.error?.kind, "workspace-hooks-changed");
+  // The FIFO that a run left behind does not hang the next one either.
+  assert.throws(() => assertNoWorkspaceHooks(cwd, env), /has its own agy hooks/);
+});
+
+test("a run fails when agy ran a file tool without asking the guard", { skip: process.platform === "win32" }, async () => {
+  const { env } = setupFake("guard-unasked");
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const result = await runAgyTurn(cwd, { env, prompt: "Look around." });
+  assert.equal(result.status, 1);
+  assert.equal(result.guardLoaded, true);
+  assert.equal(result.error?.kind, "guard-not-loaded");
+  assert.match(result.error.message, /without asking the plugin's tool guard/);
+});
+
 test("a run stops when its guard's hooks file is changed during it", async () => {
   const { env } = setupFake("tamper-guard");
   const cwd = makeTempDir();

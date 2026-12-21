@@ -38,6 +38,7 @@ import {
   findWorkspaceHooks,
   GUARD_DIR_ENV,
   guardWorkspaceNote,
+  isGuardedTool,
   isGuardFailure,
   isInside,
   realpathLoose,
@@ -778,7 +779,7 @@ function describeDenied(deniedActions) {
 /**
  * Turns a finished process into `{ kind, message, hint? }`, or null when the run succeeded.
  */
-export function classifyRunError({ exitCode, signal, stderr = "", result = null, deniedActions = [], finalMessage = "", write = false, timedOut = false, guardNotLoaded = false, guardTampered = false, workspaceHooksChanged = false, nonJsonLines = [] }) {
+export function classifyRunError({ exitCode, signal, stderr = "", result = null, deniedActions = [], finalMessage = "", write = false, timedOut = false, guardNotLoaded = false, guardNotAsked = false, guardTampered = false, workspaceHooksChanged = false, nonJsonLines = [] }) {
   if (workspaceHooksChanged) {
     return {
       kind: "workspace-hooks-changed",
@@ -798,6 +799,13 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
       kind: "guard-not-loaded",
       message:
         "agy did not load the plugin's tool guard, so the run was stopped at Gemini's first tool call. Run `/gemini:setup` to check the guard; if agy was just updated, update the plugin or report the agy version at https://github.com/azixxxxx/gemini-plugin-cc/issues."
+    };
+  }
+  if (guardNotAsked) {
+    return {
+      kind: "guard-not-loaded",
+      message:
+        "agy ran tools without asking the plugin's tool guard, so nothing limited what Gemini read or changed in this run. Check `git diff` and run `/gemini:setup` to check the guard; if agy was just updated, update the plugin or report the agy version at https://github.com/azixxxxx/gemini-plugin-cc/issues."
     };
   }
   const status = result?.status ?? null;
@@ -1412,6 +1420,8 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
   // The last command may have made the change after the last tool call was checked.
   workspaceHooksChanged ||= Boolean(guard?.workspaceHooksChanged());
   guardTampered ||= Boolean(guard && !guard.isIntact());
+  // The liveness marker only shows that agy ran the PreInvocation hook, not the one that decides.
+  const guardNotAsked = Boolean(guard && !guard.hasChecked() && finished.toolCalls.some((call) => call.status === "completed" && isGuardedTool(call.toolName)));
   const error = classifyRunError({
     exitCode,
     signal,
@@ -1422,6 +1432,7 @@ async function runAgyProcess(cwd, { env, availability, args, prompt, write, guar
     write,
     timedOut,
     guardNotLoaded,
+    guardNotAsked,
     guardTampered,
     workspaceHooksChanged,
     nonJsonLines: finished.nonJsonLines

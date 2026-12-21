@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 
 import {
   chooseGuardParent,
@@ -67,7 +67,8 @@ test("read-only runs may only list, search, and view files inside the repository
 
 test("write runs block commits, pushes, edits outside the repository, .git edits, and subagents", () => {
   const root = makeWorkspace();
-  const guardDir = fs.realpathSync(makeTempDir());
+  // Sorts after the repository, as agy needs to resolve relative paths against the repository.
+  const guardDir = fs.realpathSync(makeTempDir("zz-guard-"));
 
   assert.match(decide("write", root, guardDir, "run_command", { CommandLine: "git commit -am fix" }).reason, /blocks `git commit`/);
   assert.match(decide("write", root, guardDir, "send_command_input", { Input: "git push origin main\n" }).reason, /blocks `git push`/);
@@ -131,6 +132,9 @@ test("sandboxed write runs may not take a command out of the sandbox", () => {
 
   assert.match(bypass(true, true).reason, /cannot leave the sandbox/);
   assert.match(bypass(true, "true").reason, /cannot leave the sandbox/);
+  // A renamed argument is still found.
+  const renamed = { mode: "write", workspaceRoot: root, guardDir, sandbox: true, toolCall: { name: "run_command", args: { CommandLine: "npm test", bypass_sandbox: true } } };
+  assert.match(decideToolCall(renamed)?.reason ?? "allowed", /cannot leave the sandbox/);
   assert.equal(bypass(true, false), null);
   assert.equal(bypass(true, undefined), null);
   // With the sandbox off there is nothing to bypass.
@@ -174,7 +178,8 @@ test("write runs with the web turned off deny web, browser, and MCP tools only",
   assert.equal(decide("write-offline", root, guardDir, "write_to_file", { TargetFile: path.join(root, "a.js") }), null);
   assert.equal(decide("write-offline", root, guardDir, "run_command", { CommandLine: "npm test" }), null);
   assert.match(decide("write-offline", root, guardDir, "run_command", { CommandLine: "git push" }).reason, /blocks `git push`/);
-  assert.equal(decideToolCall({ mode: "write-offline", workspaceRoot: root, guardDir, toolCall: null }), null);
+  // A call the guard cannot identify is blocked in every mode.
+  assert.equal(decideToolCall({ mode: "write-offline", workspaceRoot: root, guardDir, toolCall: null })?.decision, "deny");
 });
 
 test("findGuardedGitCommand catches commit and push in common shell forms", () => {
@@ -453,6 +458,55 @@ test("write runs cannot reach any guard folder or the repository's agy hooks", (
   }
   // Other files in .agents, such as rules and workflows, stay editable.
   assert.equal(decide("write", root, guardDir, "write_file", { Path: path.join(root, ".agents", "rules.md") }), null);
+});
+
+test("write runs block tools the guard does not know and report the run incomplete", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir());
+  const decision = decide("write", root, guardDir, "apply_patch", { TargetFile: path.join(root, "app.js") });
+  assert.match(decision?.reason ?? "allowed", /apply_patch is not a tool the Gemini plugin's guard knows/);
+  assert.match(describeIncompleteRun([{ toolName: "apply_patch", reason: decision.reason }]) ?? "", /does not know these tools and blocked them: apply_patch\.$/);
+
+  // Every tool agy lists is known, so only subagents and scheduled work are blocked by name.
+  const args = { Path: path.join(root, "app.js"), CommandLine: "npm test" };
+  const blocked = AGY_TOOLS.filter((name) => decide("write", root, guardDir, name, args)?.decision === "deny");
+  assert.deepEqual(blocked, ["browser_subagent", "define_subagent", "invoke_subagent", "manage_subagents", "run_workflow", "schedule", "swarm"]);
+
+  // Tools that are no file tools still may not name a protected path.
+  assert.match(decide("write", root, guardDir, "generate_image", { OutputPath: "/etc/logo.png" })?.reason ?? "allowed", /Edits outside the repository are blocked/);
+  // A command under a renamed `args` cannot be checked.
+  assert.match(decide("write", root, guardDir, "run_command", {})?.reason ?? "allowed", /could not identify the tool call/);
+});
+
+test("write runs cannot edit through hard links, relative paths into the guard, or into the job state", () => {
+  const root = makeWorkspace();
+  const guardDir = fs.realpathSync(makeTempDir("zz-guard-"));
+  const outside = path.join(fs.realpathSync(makeTempDir()), "outside.txt");
+  fs.writeFileSync(outside, "x\n");
+  const linked = path.join(root, "linked.txt");
+  fs.linkSync(outside, linked);
+  assert.match(decide("write", root, guardDir, "edit_file", { Path: linked })?.reason ?? "allowed", /more than one hard link/);
+
+  const state = path.join(os.tmpdir(), "gemini-companion-501", "repo-1", "state.json");
+  assert.match(decide("write", root, guardDir, "write_file", { Path: state })?.reason ?? "allowed", /holds the Gemini plugin's job state/);
+
+  // When the guard folder sorts first, agy resolves relative paths inside it.
+  const firstGuard = path.join(path.dirname(root), "0-guard");
+  assert.match(decide("write", root, firstGuard, "write_file", { Path: "denials.jsonl" })?.reason ?? "allowed", /Use an absolute path/);
+  assert.equal(decide("write", root, firstGuard, "write_file", { Path: path.join(root, "a.js") }), null);
+});
+
+test("a FIFO at the repository's agy hooks counts as a change and does not block the guard", skipOnWindows, () => {
+  const root = makeWorkspace();
+  fs.mkdirSync(path.join(root, ".agents"));
+  execFileSync("mkfifo", [path.join(root, ".agents", "hooks.json")]);
+  const module = new URL("../plugins/gemini/scripts/lib/agy-guard.mjs", import.meta.url).href;
+  // In a process of its own, so a blocking read fails the test instead of hanging it.
+  const digest = spawnSync(process.execPath, ["--input-type=module", "-e", `import { workspaceHooksDigest } from ${JSON.stringify(module)}; process.stdout.write(workspaceHooksDigest(${JSON.stringify(root)}));`], {
+    encoding: "utf8",
+    timeout: 10000
+  });
+  assert.equal(digest.stdout, "unreadable");
 });
 
 test("the guard blocks every tool call once the repository's agy hooks change", () => {

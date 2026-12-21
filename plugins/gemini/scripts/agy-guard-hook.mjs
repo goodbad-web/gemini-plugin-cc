@@ -5,7 +5,7 @@
 // agy. Any failure exits non-zero, and the hook command then prints a deny decision instead.
 import process from "node:process";
 
-import { decideToolCall, GUARD_MODES, recordDenial } from "./lib/agy-guard.mjs";
+import { decideToolCall, GUARD_MODES, recordCheck, recordDenial } from "./lib/agy-guard.mjs";
 import { readStdin } from "./lib/fs.mjs";
 
 const [mode, workspaceRoot, guardDir, sandbox, workspaceHooks] = process.argv.slice(2);
@@ -15,6 +15,11 @@ if (!GUARD_MODES.includes(mode) || !workspaceRoot || !guardDir) {
 }
 
 const payload = JSON.parse((await readStdin()) || "{}");
+try {
+  recordCheck(guardDir);
+} catch {
+  // The decision below still applies; the companion then reports that the guard was not asked.
+}
 const decision = decideToolCall({
   mode,
   workspaceRoot,

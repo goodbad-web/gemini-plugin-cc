@@ -47,6 +47,10 @@ const DENIAL_LOG = "denials.jsonl";
 // A PreInvocation hook touches this file before every model call, so its absence at the first
 // tool call means agy did not load the guard. SessionStart would miss resumed conversations.
 const LIVENESS_MARKER = "invoked";
+// The PreToolUse hook touches this file for every call it decides.
+const CHECKED_MARKER = "checked";
+// Larger than any real hooks file; a bigger one is not read.
+const MAX_HOOKS_FILE_BYTES = 4 * 1024 * 1024;
 const STALE_GUARD_AGE_MS = 24 * 60 * 60 * 1000;
 // agy runs the hooks in `.agents/hooks.json` of every workspace folder, the repository's included,
 // outside the plugin's control and outside agy's sandbox. See findWorkspaceHooks.
@@ -138,6 +142,13 @@ const PATH_LIST_ARG_PATTERN = /(?:paths|files)$/i;
 // Tools that always name the file or folder they read. Without a path the guard cannot check one,
 // so read-only runs block them rather than let agy decide.
 const PATH_READ_TOOLS = new Set(["read_file", "view_file", "list_dir", "find_by_name", "grep_search"]);
+// Queues agent work for later, outside this run and its guard.
+const DEFERRED_WORK_TOOLS = new Set(["schedule"]);
+// Without case and separators, so the check survives a renamed argument.
+const BYPASS_SANDBOX_ARG_PATTERN = /^bypass[_-]?sandbox$/i;
+// Job state outside a Claude Code session lies in a folder with this prefix in the temp folder
+// (see resolveFallbackStateRoot in state.mjs).
+const FALLBACK_STATE_PREFIX = "gemini-companion";
 
 export const GUARD_FAILURE_DECISION = Object.freeze({
   decision: "deny",
@@ -185,7 +196,8 @@ function resolveToolPath(value, workspaceRoot) {
   return realpathLoose(path.isAbsolute(value) ? value : path.join(workspaceRoot, value));
 }
 
-function toolPaths(args, workspaceRoot) {
+/** The path arguments of a tool call, as given. */
+function toolPathValues(args) {
   const values = [];
   for (const [key, value] of Object.entries(args ?? {})) {
     if (typeof value === "string" && value.trim() && PATH_ARG_PATTERN.test(key)) {
@@ -194,7 +206,11 @@ function toolPaths(args, workspaceRoot) {
       values.push(...value.filter((entry) => typeof entry === "string" && entry.trim()).map((entry) => entry.trim()));
     }
   }
-  return values.map((value) => resolveToolPath(value, workspaceRoot));
+  return values;
+}
+
+function toolPaths(args, workspaceRoot) {
+  return toolPathValues(args).map((value) => resolveToolPath(value, workspaceRoot));
 }
 
 function shellWords(segment) {
@@ -237,7 +253,7 @@ export function findGuardedGitCommand(commandLine) {
   return null;
 }
 
-const UNIDENTIFIED_CALL_REASON = "This read-only run could not identify the tool call, so it was blocked.";
+const UNIDENTIFIED_CALL_REASON = "The tool guard could not identify the tool call, so it was blocked.";
 const MISSING_PATH_REASON_PREFIX = "The tool guard could not find which file";
 export const WORKSPACE_HOOKS_CHANGED_REASON =
   "The repository's .agents/hooks.json changed during this run. agy runs those hooks outside the plugin's guard and sandbox, so every further tool call is blocked.";
@@ -247,13 +263,30 @@ function missingPathReason(toolName) {
 }
 
 /**
+ * Reads a small regular file. Throws for anything else: reading a FIFO that a sandboxed command put
+ * there would block forever, in the hook as in the companion.
+ */
+function readRegularFile(file) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_HOOKS_FILE_BYTES) {
+      throw new Error(`${file} is not a regular file of a usual size.`);
+    }
+    return fs.readFileSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
  * Fingerprints the repository's own agy hooks file: "none" when there is none, else a hash of its
  * content. A file that exists but cannot be read still counts as present.
  */
 export function workspaceHooksDigest(workspaceRoot) {
   const file = path.join(workspaceRoot, WORKSPACE_HOOKS_FILE);
   try {
-    return `sha256:${createHash("sha256").update(fs.readFileSync(file)).digest("hex")}`;
+    return `sha256:${createHash("sha256").update(readRegularFile(file)).digest("hex")}`;
   } catch (error) {
     if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
       try {
@@ -281,8 +314,30 @@ function unknownToolReason(toolName) {
   return `${toolName} is not available in this read-only run.`;
 }
 
+function unknownWriteToolReason(toolName) {
+  return `${toolName} is not a tool the Gemini plugin's guard knows, so it was blocked.`;
+}
+
 function deny(reason) {
   return { decision: "deny", reason };
+}
+
+/** True when an existing file has another name, which may lie outside the repository. */
+function hasOtherHardLinks(target) {
+  try {
+    const stat = fs.lstatSync(target);
+    return stat.isFile() && stat.nlink > 1;
+  } catch {
+    return false;
+  }
+}
+
+function isInsideFallbackState(temporaryRoot, target, platform) {
+  if (!isInsideAnyCase(temporaryRoot, target, platform)) {
+    return false;
+  }
+  const [first] = path.relative(temporaryRoot, target).split(path.sep);
+  return first.toLowerCase() === FALLBACK_STATE_PREFIX || first.toLowerCase().startsWith(`${FALLBACK_STATE_PREFIX}-`);
 }
 
 export function temporaryRoots() {
@@ -335,13 +390,16 @@ function decideWrite(toolName, args, context) {
   if (COMMAND_TOOLS.has(toolName)) {
     // agy runs the command outside the sandbox, or ends the run without an answer, when the model
     // sets this argument. Denying it here lets Gemini continue inside the sandbox.
-    if (context.sandbox && String(args?.BypassSandbox).toLowerCase() === "true") {
+    if (context.sandbox && Object.entries(args).some(([key, value]) => BYPASS_SANDBOX_ARG_PATTERN.test(key) && String(value).toLowerCase() === "true")) {
       return deny("Commands cannot leave the sandbox in this run. Run the command without BypassSandbox, or report that it needs access the sandbox blocks.");
     }
     const commandText = Object.entries(args ?? {})
       .filter(([key, value]) => typeof value === "string" && !DESCRIPTIVE_ARGS.has(key))
       .map(([, value]) => value)
       .join("\n");
+    if (toolName === "run_command" && !commandText.trim()) {
+      return deny(UNIDENTIFIED_CALL_REASON);
+    }
     const cwd = typeof args?.Cwd === "string" && args.Cwd.trim() ? resolveToolPath(args.Cwd.trim(), context.workspaceRoot) : null;
     if (cwd && isInside(context.guardDir, cwd)) {
       return deny(`That folder only holds the plugin's settings. Run commands from the repository root, ${context.workspaceRoot}.`);
@@ -355,36 +413,53 @@ function decideWrite(toolName, args, context) {
     }
     return null;
   }
-  if (EDIT_TOOLS.has(toolName)) {
-    const gitDir = path.join(context.workspaceRoot, ".git");
-    const hooksFile = path.join(context.workspaceRoot, WORKSPACE_HOOKS_FILE);
-    const targets = toolPaths(args, context.workspaceRoot);
-    if (targets.length === 0) {
-      return deny(missingPathReason(toolName));
+  if (DEFERRED_WORK_TOOLS.has(toolName)) {
+    return deny("Scheduling work is disabled in Gemini plugin runs: it would run after this headless run has ended. Do the work directly.");
+  }
+  // agy's file tools run outside its sandbox, so a new tool that edits files must not slip through.
+  const editsFiles = EDIT_TOOLS.has(toolName);
+  if (!editsFiles && !NON_READING_TOOLS.has(toolName)) {
+    return READ_ONLY_TOOLS.has(toolName) || isNetworkTool(toolName) ? null : deny(`${unknownWriteToolReason(toolName)} Use the file and command tools instead.`);
+  }
+  const gitDir = path.join(context.workspaceRoot, ".git");
+  const hooksFile = path.join(context.workspaceRoot, WORKSPACE_HOOKS_FILE);
+  const values = toolPathValues(args);
+  if (values.length === 0) {
+    return editsFiles ? deny(missingPathReason(toolName)) : null;
+  }
+  for (const value of values) {
+    const target = resolveToolPath(value, context.workspaceRoot);
+    if (isInsideAnyCase(context.guardDir, target, context.platform) || isGuardFolderPath(target, context.platform)) {
+      return deny(`That folder only holds the plugin's settings. Edit files under the repository root, ${context.workspaceRoot}.`);
     }
-    for (const target of targets) {
-      if (isInsideAnyCase(context.guardDir, target, context.platform) || isGuardFolderPath(target, context.platform)) {
-        return deny(`That folder only holds the plugin's settings. Edit files under the repository root, ${context.workspaceRoot}.`);
-      }
-      if (isInsideAnyCase(gitDir, target, context.platform)) {
-        return deny("Edits inside .git are blocked in Gemini plugin runs.");
-      }
-      if (isInsideAnyCase(hooksFile, target, context.platform)) {
-        return deny("Edits to .agents/hooks.json are blocked in Gemini plugin runs: agy would run those hooks outside the sandbox.");
-      }
-      const toolConfig = CLAUDE_CODE_EXECUTABLE_CONFIG.find((file) => isInsideAnyCase(path.join(context.workspaceRoot, file), target, context.platform));
-      if (toolConfig) {
-        return deny(
-          `Edits to ${toolConfig} are blocked in Gemini plugin runs: Claude Code runs the hooks and servers it configures outside agy's sandbox. Describe the change you would make in your answer instead.`
-        );
-      }
-      const allowed =
-        isInside(context.workspaceRoot, target) ||
-        insideArtifactDir(context, target) ||
-        context.temporaryRoots.some((root) => isInside(root, target));
-      if (!allowed) {
-        return deny(`Edits outside the repository are blocked in Gemini plugin runs (${target}). Edit files under ${context.workspaceRoot}.`);
-      }
+    if (isInsideAnyCase(gitDir, target, context.platform)) {
+      return deny("Edits inside .git are blocked in Gemini plugin runs.");
+    }
+    if (isInsideAnyCase(hooksFile, target, context.platform)) {
+      return deny("Edits to .agents/hooks.json are blocked in Gemini plugin runs: agy would run those hooks outside the sandbox.");
+    }
+    const toolConfig = CLAUDE_CODE_EXECUTABLE_CONFIG.find((file) => isInsideAnyCase(path.join(context.workspaceRoot, file), target, context.platform));
+    if (toolConfig) {
+      return deny(
+        `Edits to ${toolConfig} are blocked in Gemini plugin runs: Claude Code runs the hooks and servers it configures outside agy's sandbox. Describe the change you would make in your answer instead.`
+      );
+    }
+    if (!isInside(context.workspaceRoot, target) && context.temporaryRoots.some((root) => isInsideFallbackState(root, target, context.platform))) {
+      return deny("That folder holds the Gemini plugin's job state, which this run may not change.");
+    }
+    const allowed =
+      isInside(context.workspaceRoot, target) ||
+      insideArtifactDir(context, target) ||
+      context.temporaryRoots.some((root) => isInside(root, target));
+    if (!allowed) {
+      return deny(`Edits outside the repository are blocked in Gemini plugin runs (${target}). Edit files under ${context.workspaceRoot}.`);
+    }
+    if (hasOtherHardLinks(target)) {
+      return deny(`${target} has more than one hard link, so an edit could change a file outside the repository. Replace it with a copy first, or describe the change in your answer.`);
+    }
+    // agy resolves relative paths against its first workspace folder, which is then the guard's.
+    if (!context.workspaceFirst && !path.isAbsolute(value) && !value.startsWith("~")) {
+      return deny(`Use an absolute path under ${context.workspaceRoot} for file edits; relative paths do not start at the repository in this run.`);
     }
   }
   return null;
@@ -404,7 +479,7 @@ export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false,
   }
   const toolName = String(toolCall?.name ?? "").trim();
   if (!toolName) {
-    return mode === "read-only" ? deny(UNIDENTIFIED_CALL_REASON) : null;
+    return deny(UNIDENTIFIED_CALL_REASON);
   }
   const args = toolCall?.args && typeof toolCall.args === "object" ? toolCall.args : {};
   const context = {
@@ -413,6 +488,7 @@ export function decideToolCall({ mode, workspaceRoot, guardDir, sandbox = false,
     platform,
     workspaceRoot: realpathLoose(workspaceRoot),
     guardDir: realpathLoose(guardDir),
+    workspaceFirst: comparePaths(realpathLoose(guardDir), realpathLoose(workspaceRoot)) > 0,
     artifactDir: typeof artifactDir === "string" && path.isAbsolute(artifactDir) ? realpathLoose(artifactDir) : null,
     temporaryRoots: temporaryRoots()
   };
@@ -430,6 +506,16 @@ function comparePaths(left, right) {
 
 export function recordDenial(guardDir, toolName, reason) {
   fs.appendFileSync(path.join(guardDir, DENIAL_LOG), `${JSON.stringify({ toolName, reason })}\n`, "utf8");
+}
+
+/** Notes that the hook was asked about a tool call, see `hasChecked` in createAgyGuard. */
+export function recordCheck(guardDir) {
+  fs.writeFileSync(path.join(guardDir, CHECKED_MARKER), "");
+}
+
+/** True for tools whose calls agy must put to the guard: they touch files or run commands. */
+export function isGuardedTool(toolName) {
+  return PATH_READ_TOOLS.has(toolName) || EDIT_TOOLS.has(toolName) || COMMAND_TOOLS.has(toolName);
 }
 
 /** Returns the denials the hook logged, or null when it logged none. */
@@ -485,7 +571,8 @@ export function isGuardFailure(call) {
 
 function isUnknownToolDenial(call) {
   const known = SUBAGENT_TOOLS.has(call?.toolName) || NON_READING_TOOLS.has(call?.toolName);
-  return !known && String(call?.reason ?? "").startsWith(unknownToolReason(call?.toolName));
+  const reason = String(call?.reason ?? "");
+  return !known && (reason.startsWith(unknownToolReason(call?.toolName)) || reason.startsWith(unknownWriteToolReason(call?.toolName)));
 }
 
 /** Removes a guard folder, refusing anything that does not look like one. */
@@ -679,10 +766,14 @@ export function createAgyGuard({ mode, workspaceRoot, sandbox = false, nodePath 
     isLoaded() {
       return fs.existsSync(markerPath);
     },
+    /** True once agy has asked the guard about a tool call. */
+    hasChecked() {
+      return fs.existsSync(path.join(directory, CHECKED_MARKER));
+    },
     /** False when the guard's hooks file was changed or removed during the run. */
     isIntact() {
       try {
-        return fs.readFileSync(hooksPath, "utf8") === hooksText;
+        return readRegularFile(hooksPath).toString("utf8") === hooksText;
       } catch {
         return false;
       }

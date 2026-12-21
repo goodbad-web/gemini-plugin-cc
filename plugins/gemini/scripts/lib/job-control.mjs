@@ -8,6 +8,13 @@ import { resolveWorkspaceRoot } from "./workspace.mjs";
 export const DEFAULT_MAX_STATUS_JOBS = 8;
 export const DEFAULT_MAX_PROGRESS_LINES = 4;
 
+/** The class of the stop hook's own reviews. They show in the status, but no command picks one unless it is named. */
+export const GATE_JOB_CLASS = "gate";
+
+function isUserJob(job) {
+  return job.jobClass !== GATE_JOB_CLASS;
+}
+
 export function sortJobsNewestFirst(jobs) {
   return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
 }
@@ -261,7 +268,7 @@ export function buildStatusSnapshot(cwd, options = {}) {
     .filter((job) => job.status === "queued" || job.status === "running")
     .map((job) => enrichJob(job, { maxProgressLines }));
 
-  const latestFinishedRaw = jobs.find((job) => job.status !== "queued" && job.status !== "running") ?? null;
+  const latestFinishedRaw = jobs.find((job) => isUserJob(job) && job.status !== "queued" && job.status !== "running") ?? null;
   const latestFinished = latestFinishedRaw ? enrichJob(latestFinishedRaw, { maxProgressLines }) : null;
 
   const recent = (options.all ? jobs : jobs.slice(0, maxJobs))
@@ -297,7 +304,7 @@ export function buildSingleJobSnapshot(cwd, reference, options = {}) {
 export function resolveResultJob(cwd, reference) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
-  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)));
+  const jobs = sortJobsNewestFirst(reference ? listJobs(workspaceRoot) : filterJobsForCurrentSession(listJobs(workspaceRoot)).filter(isUserJob));
   if (reference) {
     // Match the id against every job first, so a job that is still running says so instead of
     // "No job found".
@@ -343,7 +350,7 @@ export function resolveOnlyActiveJob(cwd, command, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
   const activeJobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options)).filter(
-    (job) => job.status === "queued" || job.status === "running"
+    (job) => isUserJob(job) && (job.status === "queued" || job.status === "running")
   );
   if (activeJobs.length > 1) {
     throw new Error(`Multiple Gemini jobs are active: ${describeJobChoices(activeJobs)}. Pass a job id to ${command}.`);
@@ -383,7 +390,9 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
     return { workspaceRoot, job: selected };
   }
 
-  const sessionScopedActiveJobs = filterJobsForCurrentSession(activeJobs, options);
+  const sessionJobs = filterJobsForCurrentSession(activeJobs, options);
+  const userJobs = sessionJobs.filter(isUserJob);
+  const sessionScopedActiveJobs = userJobs.length > 0 ? userJobs : sessionJobs;
 
   if (sessionScopedActiveJobs.length === 1) {
     return { workspaceRoot, job: sessionScopedActiveJobs[0] };

@@ -160,7 +160,7 @@ Ask Gemini to redesign the database connection to be more resilient.
 
 ### `/gemini:status`
 
-Shows running and recent Gemini jobs for the current repository. A job whose process died without finishing, for example after a restart, is marked as failed instead of staying "running".
+Shows running and recent Gemini jobs for the current repository. Reviews of the [review gate](#geminisetup) are listed as `review-gate`; `--resume`, `/gemini:result`, and `--wait` without a job id skip them. A job whose process died without finishing, for example after a restart, is marked as failed instead of staying "running".
 
 `--wait` waits for a job to finish, for up to 4 minutes, and then shows it. Without a job id it waits for the only job running in the session; when several run, it lists them so you can pick one.
 

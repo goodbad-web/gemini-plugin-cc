@@ -63,6 +63,7 @@ import {
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
+  GATE_JOB_CLASS,
   processAlive,
   readStoredJob,
   reconcileStaleJobs,
@@ -97,7 +98,6 @@ const ROOT_DIR = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REVIEW_SCHEMA = path.join(ROOT_DIR, "schemas", "review-output.schema.json");
 const DEFAULT_STATUS_WAIT_TIMEOUT_MS = 240000;
 const DEFAULT_STATUS_POLL_INTERVAL_MS = 2000;
-const STOP_REVIEW_TASK_MARKER = "Run a stop-gate review of the previous Claude turn.";
 // A foreground review or task runs in a detached worker and the command only follows it, for at
 // most this long: below the 10-minute cap of Claude Code's Bash tool, so the command can hand back
 // the job id itself instead of being cut off and losing the result.
@@ -892,8 +892,8 @@ function buildReviewJobMetadata(reviewName, target) {
   };
 }
 
-function buildTaskRunMetadata({ prompt, resumeLast = false }) {
-  if (!resumeLast && String(prompt ?? "").includes(STOP_REVIEW_TASK_MARKER)) {
+function buildTaskRunMetadata({ prompt, resumeLast = false, stopGate = false }) {
+  if (stopGate) {
     return {
       title: "Gemini Stop Gate Review",
       summary: "Stop-gate review of previous Claude turn"
@@ -915,6 +915,9 @@ function renderQueuedTaskLaunch(payload) {
 function getJobKindLabel(kind, jobClass) {
   if (kind === "adversarial-review") {
     return "adversarial-review";
+  }
+  if (jobClass === GATE_JOB_CLASS) {
+    return "review-gate";
   }
   return jobClass === "review" ? "review" : "rescue";
 }
@@ -944,13 +947,13 @@ function createTrackedProgress(job, options = {}) {
   };
 }
 
-function buildTaskJob(workspaceRoot, taskMetadata, write) {
+function buildTaskJob(workspaceRoot, taskMetadata, { write = false, stopGate = false } = {}) {
   return createCompanionJob({
-    prefix: "task",
-    kind: "task",
+    prefix: stopGate ? "gate" : "task",
+    kind: stopGate ? "stop-gate" : "task",
     title: taskMetadata.title,
     workspaceRoot,
-    jobClass: "task",
+    jobClass: stopGate ? GATE_JOB_CLASS : "task",
     summary: taskMetadata.summary,
     write
   });
@@ -1300,7 +1303,7 @@ async function handleReview(argv) {
 async function handleTask(argv) {
   const parsed = parseCommandInput(argv, {
     valueOptions: ["model", "effort", "cwd", "prompt-file", "wait-budget-ms"],
-    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "in-process"]
+    booleanOptions: ["json", "write", "resume-last", "resume", "fresh", "background", "stop-gate"]
   });
   const { options } = parsed;
   const { spec, rest: positionals } = takeModelShorthand(parsed.positionals);
@@ -1320,18 +1323,24 @@ async function handleTask(argv) {
     throw new Error("Choose either --resume/--resume-last or --fresh.");
   }
   const write = Boolean(options.write);
+  // The stop hook's own review: it runs in this process, and never counts as the user's rescue.
+  const stopGate = Boolean(options["stop-gate"]);
+  if (stopGate && (write || resumeLast || options.background)) {
+    throw new Error("--stop-gate runs a new read-only review in the foreground; it takes no --write, --resume, or --background.");
+  }
   const sandbox = resolveSandbox(workspaceRoot);
   const web = resolveWeb(workspaceRoot);
   const taskMetadata = buildTaskRunMetadata({
     prompt,
-    resumeLast
+    resumeLast,
+    stopGate
   });
 
   if (options.background) {
     ensureAgyAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
 
-    const job = buildTaskJob(workspaceRoot, taskMetadata, write);
+    const job = buildTaskJob(workspaceRoot, taskMetadata, { write });
     const request = buildTaskRequest({
       cwd,
       model,
@@ -1350,8 +1359,8 @@ async function handleTask(argv) {
   }
 
   const waitBudgetMs = resolveWaitBudgetMs(options["wait-budget-ms"]);
-  const job = buildTaskJob(workspaceRoot, taskMetadata, write);
-  if (!options["in-process"]) {
+  const job = buildTaskJob(workspaceRoot, taskMetadata, { write, stopGate });
+  if (!stopGate) {
     ensureAgyAvailable(cwd);
     requireTaskRequest(prompt, resumeLast);
   }
@@ -1360,7 +1369,7 @@ async function handleTask(argv) {
     job,
     buildTaskRequest({ cwd, model, effort, notes, prompt, write, sandbox, web, resumeLast, jobId: job.id }),
     executeTaskRun,
-    { json: options.json, inProcess: options["in-process"], waitBudgetMs }
+    { json: options.json, inProcess: stopGate, waitBudgetMs }
   );
 }
 

@@ -1413,6 +1413,29 @@ test("stop hook reviews the working tree and blocks on findings when the gate is
   assertReadOnly(invocation);
 });
 
+test("the review gate's runs do not take the place of the user's rescue in resume, result, and status", () => {
+  const repo = makeDirtyRepo();
+  const { binDir } = setupFake();
+  const env = buildEnv(binDir, { GEMINI_COMPANION_SESSION_ID: "sess-1" });
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  assert.equal(companion(["task", "fix the empty state"], { cwd: repo, env }).status, 0);
+  const rescue = JSON.parse(companion(["task-resume-candidate", "--json"], { cwd: repo, env }).stdout).candidate;
+
+  const gate = run("node", [STOP_HOOK], { cwd: repo, env, input: JSON.stringify({ cwd: repo, session_id: "sess-1" }) });
+  assert.equal(gate.status, 0, gate.stderr);
+
+  const candidate = JSON.parse(companion(["task-resume-candidate", "--json"], { cwd: repo, env }).stdout).candidate;
+  assert.equal(candidate.id, rescue.id);
+  const result = JSON.parse(companion(["result", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(result.job.id, rescue.id);
+  const status = JSON.parse(companion(["status", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(status.latestFinished.id, rescue.id);
+  const gateJob = status.recent.find((job) => job.jobClass === "gate");
+  assert.equal(gateJob.kindLabel, "review-gate");
+  // Named by its id, a gate review can still be read.
+  assert.equal(JSON.parse(companion(["result", gateJob.id, "--json"], { cwd: repo, env }).stdout).job.id, gateJob.id);
+});
+
 test("stop hook allows a clean review and stays quiet when the gate is disabled", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake();
@@ -1474,6 +1497,8 @@ test("stop hook passes on every line of a BLOCK answer", () => {
 
   assert.equal(output.decision, "block");
   assert.match(output.reason, /Two issues remain\.\n1\. Missing empty-state guard in app\.js\.\n2\. The new test never runs the error path\./);
+  // The findings cannot close the block that frames them.
+  assert.equal(output.reason.match(/<\s*\/\s*gemini_findings/g).length, 1);
 });
 
 test("stop hook shows what the review said when it lacks an ALLOW or BLOCK line", () => {

@@ -7,9 +7,10 @@ import { fileURLToPath } from "node:url";
 
 import { getAgyAvailability } from "./lib/agy.mjs";
 import { readStdin } from "./lib/fs.mjs";
-import { collectReviewContext } from "./lib/git.mjs";
+import { collectNewCommits, collectReviewContext, getHeadCommit } from "./lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig, isActiveJob, listJobs, PLUGIN_DATA_ENV, sortJobsNewestFirst, updateStateFile } from "./lib/state.mjs";
+import { readGateSession, updateGateSession } from "./lib/review-gate-state.mjs";
+import { getConfig, isActiveJob, listJobs, PLUGIN_DATA_ENV, sortJobsNewestFirst } from "./lib/state.mjs";
 import { filterJobsForSession, getCurrentSessionId, reconcileStaleJobs } from "./lib/job-control.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
@@ -22,8 +23,6 @@ const STOP_REVIEW_TIMEOUT_MS = 13 * 60 * 1000;
 // After this many blocks in a row in one session the gate lets the stop through, so a finding
 // Claude cannot fix does not loop until Claude Code's own continuation cap.
 const MAX_CONSECUTIVE_BLOCKS = 3;
-const GATE_STATE_FILE = "review-gate.json";
-const GATE_STATE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const STOP_REVIEW_CONTEXT_MAX_BYTES = 256 * 1024;
 const MAX_BLOCK_REASON_CHARS = 2000;
 const MAX_UNEXPECTED_ANSWER_CHARS = 400;
@@ -49,28 +48,42 @@ function logNote(message) {
   process.stderr.write(`${message}\n`);
 }
 
+/** The commits Claude made since the last stop the gate let through, for a turn that ended with a clean tree. */
+function buildCommitContext(cwd, baseline) {
+  if (!baseline?.head) {
+    return "";
+  }
+  try {
+    const commits = collectNewCommits(cwd, baseline.head, Number(baseline.headAt ?? 0), STOP_REVIEW_CONTEXT_MAX_BYTES);
+    return commits ? ["", "# Commits Since the Last Review", "", commits].join("\n") : "";
+  } catch {
+    // The baseline may be gone, for example after a rebase and `git gc`.
+    return "";
+  }
+}
+
 // Read-only Gemini runs cannot call git, so the hook hands Gemini the working tree itself.
-function buildRepositoryContext(cwd) {
+function buildRepositoryContext(cwd, baseline) {
   try {
     const context = collectReviewContext(
       cwd,
       { mode: "working-tree", label: "working tree diff", explicit: true },
       { maxInlineDiffBytes: STOP_REVIEW_CONTEXT_MAX_BYTES }
     );
-    return [context.summary, context.collectionGuidance, "", context.content].join("\n");
+    return [context.summary, context.collectionGuidance, "", context.content, buildCommitContext(cwd, baseline)].join("\n").trimEnd();
   } catch (error) {
     return `(Working tree context unavailable: ${error instanceof Error ? error.message : String(error)})`;
   }
 }
 
-function buildStopReviewPrompt(cwd, input = {}) {
+function buildStopReviewPrompt(cwd, input = {}, baseline = null) {
   const lastAssistantMessage = String(input.last_assistant_message ?? "").trim();
   const template = loadPromptTemplate(ROOT_DIR, "stop-review-gate");
   const claudeResponseBlock = lastAssistantMessage
     ? ["Previous Claude response:", lastAssistantMessage].join("\n")
     : "";
   return interpolateTemplate(template, {
-    REPOSITORY_CONTEXT: buildRepositoryContext(cwd),
+    REPOSITORY_CONTEXT: buildRepositoryContext(cwd, baseline),
     CLAUDE_RESPONSE_BLOCK: claudeResponseBlock
   });
 }
@@ -135,9 +148,9 @@ function excerpt(text, limit) {
   return value.length <= limit ? value : `${value.slice(0, limit - 3).trimEnd()}...`;
 }
 
-function runStopReview(cwd, input = {}, config = {}) {
+function runStopReview(cwd, input = {}, config = {}, baseline = null) {
   const scriptPath = path.join(SCRIPT_DIR, "gemini-companion.mjs");
-  const prompt = buildStopReviewPrompt(cwd, input);
+  const prompt = buildStopReviewPrompt(cwd, input, baseline);
   const childEnv = {
     ...process.env,
     ...(input.session_id ? { [SESSION_ID_ENV]: input.session_id } : {})
@@ -181,31 +194,6 @@ function runStopReview(cwd, input = {}, config = {}) {
   }
 }
 
-/** Counts consecutive blocks per session; returns the count including this block. */
-function recordGateBlock(workspaceRoot, sessionKey) {
-  return updateStateFile(workspaceRoot, GATE_STATE_FILE, (data) => {
-    const now = Date.now();
-    const sessions = data.sessions && typeof data.sessions === "object" ? data.sessions : {};
-    for (const [key, entry] of Object.entries(sessions)) {
-      if (!entry || now - Number(entry.updatedAt ?? 0) > GATE_STATE_MAX_AGE_MS) {
-        delete sessions[key];
-      }
-    }
-    const blocks = Number(sessions[sessionKey]?.consecutiveBlocks ?? 0) + 1;
-    sessions[sessionKey] = { consecutiveBlocks: blocks, updatedAt: now };
-    data.sessions = sessions;
-    return blocks;
-  });
-}
-
-function resetGateBlocks(workspaceRoot, sessionKey) {
-  updateStateFile(workspaceRoot, GATE_STATE_FILE, (data) => {
-    if (data.sessions && typeof data.sessions === "object") {
-      delete data.sessions[sessionKey];
-    }
-  });
-}
-
 function withNote(message, note) {
   return note ? `${message} ${note}` : message;
 }
@@ -235,12 +223,18 @@ async function main() {
   }
 
   const sessionKey = input.session_id || process.env[SESSION_ID_ENV] || "default";
-  const review = runStopReview(cwd, input, config);
+  // Read before the review: what is committed while it runs belongs to the next one.
+  const reviewed = { head: getHeadCommit(cwd), headAt: Date.now() };
+  const review = runStopReview(cwd, input, config, readGateSession(workspaceRoot, sessionKey));
+  // A stop that goes through starts the next turn. A blocked one does not: the fixes are reviewed
+  // together with the commits they fix.
+  const passStop = () => updateGateSession(workspaceRoot, sessionKey, { ...reviewed, consecutiveBlocks: 0 });
 
   if (review.verdict === "block") {
-    const blocks = recordGateBlock(workspaceRoot, sessionKey);
+    const blocks = Number(readGateSession(workspaceRoot, sessionKey)?.consecutiveBlocks ?? 0) + 1;
+    updateGateSession(workspaceRoot, sessionKey, { consecutiveBlocks: blocks });
     if (blocks > MAX_CONSECUTIVE_BLOCKS) {
-      resetGateBlocks(workspaceRoot, sessionKey);
+      passStop();
       emitDecision({
         systemMessage: withNote(
           `The Gemini review gate blocked ${MAX_CONSECUTIVE_BLOCKS} times in a row in this session, so this stop goes through. Last finding: ${review.findings ?? review.reason} Run /gemini:review --wait to see all findings.`,
@@ -253,7 +247,7 @@ async function main() {
     return;
   }
 
-  resetGateBlocks(workspaceRoot, sessionKey);
+  passStop();
   if (review.verdict === "error") {
     // A gate that cannot run must not trap the session: an expired sign-in or a used-up quota
     // would otherwise block every stop.

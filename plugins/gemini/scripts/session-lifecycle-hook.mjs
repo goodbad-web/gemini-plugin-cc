@@ -4,8 +4,10 @@ import fs from "node:fs";
 import process from "node:process";
 
 import { readStdin } from "./lib/fs.mjs";
+import { getHeadCommit } from "./lib/git.mjs";
 import { stopJobProcesses } from "./lib/job-control.mjs";
-import { isActiveJob, loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
+import { readGateSession, updateGateSession } from "./lib/review-gate-state.mjs";
+import { getConfig, isActiveJob, loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -89,10 +91,27 @@ function cleanupSessionJobs(cwd, sessionId) {
   });
 }
 
+/** Gives the review gate a commit to compare with at the end of the session's first turn. */
+function recordReviewBaseline(cwd, sessionId) {
+  if (!sessionId) {
+    return;
+  }
+  const workspaceRoot = resolveWorkspaceRoot(cwd);
+  // SessionStart also runs on resume and compaction, in the middle of the work.
+  if (!getConfig(workspaceRoot).stopReviewGate || readGateSession(workspaceRoot, sessionId)) {
+    return;
+  }
+  const head = getHeadCommit(cwd);
+  if (head) {
+    updateGateSession(workspaceRoot, sessionId, { head, headAt: Date.now() });
+  }
+}
+
 function handleSessionStart(input) {
   appendEnvVar(SESSION_ID_ENV, input.session_id);
   // Never export CLAUDE_PLUGIN_DATA itself: that would redirect other plugins' Bash calls here.
   appendEnvVar(PLUGIN_DATA_ENV, process.env[PLUGIN_DATA_ENV]);
+  recordReviewBaseline(input.cwd || process.cwd(), input.session_id);
 }
 
 function handleSessionEnd(input) {

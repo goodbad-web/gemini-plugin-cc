@@ -528,6 +528,27 @@ function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranc
   };
 }
 
+/** The commit HEAD points to, or null outside a repository and before the first commit. */
+export function getHeadCommit(cwd) {
+  const head = git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+  return !head.error && head.status === 0 ? head.stdout.trim() : null;
+}
+
+/**
+ * The log and diff of the commits since `baseCommit`, or null when none of them was made after
+ * `since` (milliseconds): switching to another branch also moves HEAD, but adds no work.
+ */
+export function collectNewCommits(cwd, baseCommit, since, maxBytes) {
+  const repoRoot = getRepoRoot(cwd);
+  // git compares whole seconds.
+  const args = ["rev-list", "--count", `--since=${Math.floor(since / 1000)}`, `${baseCommit}..HEAD`];
+  const count = git(repoRoot, args);
+  if (count.error || count.status !== 0 || Number(count.stdout.trim()) === 0) {
+    return null;
+  }
+  return collectBranchContext(repoRoot, baseCommit, maxBytes).content;
+}
+
 function buildCollectionGuidance(details) {
   const base =
     'This is a read-only run: you can read files inside the repository with read_file or view_file, but you cannot list folders, search file contents, run shell commands, edit files, or use the web. "Repository Files" in the repository context lists the files that exist.';
@@ -572,7 +593,6 @@ export function snapshotRefs(cwd) {
   if (refs.error || refs.status !== 0) {
     return null;
   }
-  const head = git(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   const map = new Map();
   for (const line of String(refs.stdout).split("\n")) {
     const [name, objectName] = line.trim().split(" ");
@@ -580,7 +600,7 @@ export function snapshotRefs(cwd) {
       map.set(name, objectName);
     }
   }
-  return { head: head.status === 0 ? head.stdout.trim() : null, refs: map };
+  return { head: getHeadCommit(cwd), refs: map };
 }
 
 export function describeRefChanges(before, after) {

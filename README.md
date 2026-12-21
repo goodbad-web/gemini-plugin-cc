@@ -222,7 +222,7 @@ It also manages three per-repository switches:
 
 `--disable-web` turns off web, browser, and MCP tools for write-capable runs in the repository, and network access for sandboxed shell commands on agy 1.5.22 and later; read-only runs never have them.
 
-When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini review of Claude's last turn against the current working tree. If that review finds issues, the stop is blocked so Claude can address them first. To keep the gate from trapping a session:
+When the review gate is enabled, the plugin uses a `Stop` hook to run a Gemini review of Claude's last turn against the current working tree and the commits made since the last stop it let through. If that review finds issues, the stop is blocked so Claude can address them first. To keep the gate from trapping a session:
 
 - Claude receives the findings framed as another model's review to verify, not as instructions, because Gemini reads the repository and text in it can try to steer it.
 - After three blocks in a row in one session, the next stop goes through with a message that repeats the last finding.

@@ -1489,6 +1489,61 @@ test("the review gate's runs do not take the place of the user's rescue in resum
   assert.equal(JSON.parse(companion(["result", gateJob.id, "--json"], { cwd: repo, env }).stdout).job.id, gateJob.id);
 });
 
+test("the review gate also reviews what was committed since the last stop it let through", () => {
+  const repo = makeRepo();
+  const { binDir, env } = setupFake();
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  const hook = (script, event, extraEnv = env) => {
+    const args = script === SESSION_HOOK ? [script, event] : [script];
+    const result = run("node", args, { cwd: repo, env: extraEnv, input: JSON.stringify({ hook_event_name: event, cwd: repo, session_id: "sess-1" }) });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const commit = (name) => {
+    fs.writeFileSync(path.join(repo, `${name}.js`), `export const marker = "${name}";\n`);
+    run("git", ["add", "."], { cwd: repo });
+    assert.equal(run("git", ["commit", "-m", `add ${name}`], { cwd: repo }).status, 0);
+  };
+  const stop = () => {
+    hook(STOP_HOOK, "Stop");
+    return lastInvocation(binDir).prompt;
+  };
+
+  hook(SESSION_HOOK, "SessionStart");
+  commit("first");
+  const firstTurn = stop();
+  assert.match(firstTurn, /# Commits Since the Last Review\n[\s\S]*\+export const marker = "first";/);
+
+  // The stop went through, so the next turn starts from here. Compaction in between changes nothing.
+  commit("second");
+  hook(SESSION_HOOK, "SessionStart");
+  const secondTurn = stop();
+  assert.match(secondTurn, /\+export const marker = "second";/);
+  assert.doesNotMatch(secondTurn, /\+export const marker = "first";/);
+  assert.doesNotMatch(stop(), /# Commits Since the Last Review\n/);
+
+  // Another branch with older commits is no new work.
+  run("git", ["checkout", "-q", "-b", "old", "HEAD~1"], { cwd: repo });
+  assert.doesNotMatch(stop(), /# Commits Since the Last Review\n/);
+});
+
+test("a stop that the review gate blocked keeps its commits in the next review", () => {
+  const repo = makeRepo();
+  const { binDir, env } = setupFake("stop-block");
+  assert.equal(companion(["setup", "--enable-review-gate", "--json"], { cwd: repo, env }).status, 0);
+  const input = JSON.stringify({ cwd: repo, session_id: "sess-1" });
+  assert.equal(run("node", [SESSION_HOOK, "SessionStart"], { cwd: repo, env, input }).status, 0);
+  fs.writeFileSync(path.join(repo, "new.js"), "export const broken = true;\n");
+  run("git", ["add", "."], { cwd: repo });
+  run("git", ["commit", "-m", "add new.js"], { cwd: repo });
+
+  for (let index = 0; index < 2; index += 1) {
+    const result = run("node", [STOP_HOOK], { cwd: repo, env, input });
+    assert.equal(JSON.parse(result.stdout).decision, "block");
+    assert.match(lastInvocation(binDir).prompt, /\+export const broken = true;/);
+  }
+});
+
 test("stop hook allows a clean review and stays quiet when the gate is disabled", () => {
   const repo = makeDirtyRepo();
   const { binDir, env } = setupFake();

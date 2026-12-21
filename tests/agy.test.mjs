@@ -411,7 +411,9 @@ test("a busy server is not mistaken for a missing model or a used-up quota", () 
   // Limits of the account stay quota failures, whatever else the line says.
   assert.equal(kindOf("You have exhausted your capacity on this model. Your quota will reset after 2h."), "quota");
   assert.equal(kindOf("429 RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Resets in 3h5m."), "quota");
-  assert.equal(kindOf('{\n  "code": 429,\n  "message": "The model is overloaded.",\n  "status": "RESOURCE_EXHAUSTED"\n}'), "capacity");
+  const overloaded = '{\n  "code": 429,\n  "message": "The model is overloaded.",\n  "status": "RESOURCE_EXHAUSTED"\n}';
+  assert.equal(kindOf(overloaded), "capacity");
+  assert.equal(classifyRunError({ exitCode: 1, signal: null, stderr: overloaded }).kind, "capacity");
   assert.equal(kindOf("429 RESOURCE_EXHAUSTED"), "quota");
   assert.equal(kindOf("Error: model gemini-4-neon is not available for this account"), "model");
 });

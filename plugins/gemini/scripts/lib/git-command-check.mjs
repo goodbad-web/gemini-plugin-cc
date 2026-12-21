@@ -32,13 +32,15 @@ const GUARDED_GIT_ACTIONS = Object.freeze({
 // alias could then run any of the subcommands above.
 const GIT_ALIAS_SETTING = /^alias\./i;
 const GIT_ALIAS_DEFINED = "git config alias.*";
+// Two words of a `git clone` that define one, as in `-c alias.c=commit` or `--config=alias.c=commit`.
+const GIT_CLONE_ALIAS = /(?:^(?:-c|--config) | -c| --config=)alias\./i;
 // The same through the environment, which may be set in an earlier command.
 const GIT_ALIAS_ENVIRONMENT = /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*alias\./i;
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
 // The same for xargs, and programs that run the command that follows them.
 const XARGS_OPTION_WITH_VALUE = /^(?:-[0oprtx]*[adEIJLnPRsS]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var))$/;
-const COMMAND_WRAPPERS = new Set(["command", "env", "nice", "nohup", "sudo", "time"]);
+const COMMAND_WRAPPERS = new Set(["caffeinate", "command", "doas", "env", "exec", "ionice", "nice", "nohup", "setsid", "stdbuf", "sudo", "time", "timeout"]);
 const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 // A quoted word can hold a whole command line, as in `sh -c "git push"`.
 const NESTED_COMMAND = /[\s;|&()<>`"'\\]/;
@@ -81,11 +83,28 @@ function readBackticks(text, start, inDoubleQuotes) {
   return { value: text.slice(start, end).replace(inDoubleQuotes ? /\\([\\`$"])/g : /\\([\\`$])/g, "$1"), end: end + 1 };
 }
 
+/** Reads the here-document that starts at `start`, up to the line with its delimiter. */
+function readHeredoc(text, start, { delimiter, stripTabs }) {
+  let line = start;
+  while (line < text.length) {
+    const newline = text.indexOf("\n", line);
+    const end = newline < 0 ? text.length : newline;
+    const content = text.slice(line, end);
+    if ((stripTabs ? content.replace(/^\t+/, "") : content) === delimiter) {
+      return { value: text.slice(start, line), end: Math.min(end + 1, text.length) };
+    }
+    line = end + 1;
+  }
+  return { value: text.slice(start), end: text.length };
+}
+
 /**
  * Splits a command line into commands and each command into words, with quotes and backslashes
  * removed as the shell removes them. The targets of redirections come back in `redirected`, apart
  * from the words, because `git >log push` still runs `git push`. The commands inside a substitution
  * are listed on their own, and the word that holds it continues: `git -C $(pwd) push` is one command.
+ * Here-documents and comments are read as commands too, because `bash <<EOF` runs them, but on their
+ * own: an apostrophe in them opens no quote in the commands that follow.
  * @returns {{ words: string[], redirected: string[] }[]}
  */
 export function splitShellCommands(commandLine) {
@@ -105,11 +124,18 @@ function readCommands(text, start, inParentheses, commands) {
   let word = "";
   let inWord = false;
   let nextIsRedirected = false;
+  /** The here-document whose delimiter is the next word, and those that start at the next line. */
+  let openHeredoc = null;
+  let heredocs = [];
 
   const endWord = () => {
     if (inWord) {
       (nextIsRedirected ? current.redirected : current.words).push(word);
+      if (openHeredoc) {
+        heredocs.push({ ...openHeredoc, delimiter: word });
+      }
       nextIsRedirected = false;
+      openHeredoc = null;
     }
     word = "";
     inWord = false;
@@ -117,6 +143,7 @@ function readCommands(text, start, inParentheses, commands) {
   const endCommand = () => {
     endWord();
     nextIsRedirected = false;
+    openHeredoc = null;
     if (current.words.length > 0 || current.redirected.length > 0) {
       commands.push(current);
     }
@@ -181,10 +208,21 @@ function readCommands(text, start, inParentheses, commands) {
         inWord = false;
       }
       endWord();
+      const operator = index;
       while (/[<>&|]/.test(text[index] ?? "")) {
         index += 1;
       }
       nextIsRedirected = true;
+      if (text.slice(operator, index) === "<<") {
+        const stripTabs = text[index] === "-";
+        openHeredoc = { stripTabs };
+        index += stripTabs ? 1 : 0;
+      }
+    } else if (char === "#" && !inWord && !nextIsRedirected) {
+      const newline = text.indexOf("\n", index);
+      const end = newline < 0 ? text.length : newline;
+      readCommands(text.slice(index + 1, end), 0, false, commands);
+      index = end;
     } else if (char === "&" && next === ">") {
       endWord();
       index += 1;
@@ -196,6 +234,14 @@ function readCommands(text, start, inParentheses, commands) {
       index += 1;
       if (char === ")" && inParentheses) {
         return index;
+      }
+      if (char === "\n") {
+        for (const heredoc of heredocs) {
+          const { value, end } = readHeredoc(text, index, heredoc);
+          readCommands(value, 0, false, commands);
+          index = end;
+        }
+        heredocs = [];
       }
     } else if (/\s/.test(char)) {
       endWord();
@@ -219,6 +265,10 @@ function guardedSubcommand(subcommand, rest) {
   if (subcommand === "config" && rest.some((word) => GIT_ALIAS_SETTING.test(word))) {
     return GIT_ALIAS_DEFINED;
   }
+  // `git clone -c` saves the setting in the new repository.
+  if (subcommand === "clone" && rest.some((word, index) => GIT_CLONE_ALIAS.test(`${rest[index - 1] ?? ""} ${word}`))) {
+    return GIT_ALIAS_DEFINED;
+  }
   if (GUARDED_GIT_SUBCOMMANDS.has(subcommand)) {
     return `git ${subcommand}`;
   }
@@ -233,10 +283,8 @@ function xargsRuns(words, names, start, index) {
   while (cursor < index && (words[cursor] === "" || words[cursor].startsWith("-"))) {
     cursor += XARGS_OPTION_WITH_VALUE.test(words[cursor]) ? 2 : 1;
   }
-  while (cursor < index && (COMMAND_WRAPPERS.has(names[cursor]) || ENVIRONMENT_ASSIGNMENT.test(words[cursor]))) {
-    cursor += 1;
-  }
-  return cursor === index;
+  // The options of `env`, `timeout`, and the like are not worth telling apart from the command.
+  return cursor === index || (cursor < index && COMMAND_WRAPPERS.has(names[cursor]));
 }
 
 function findInWords(shellWords, ignoreCase) {

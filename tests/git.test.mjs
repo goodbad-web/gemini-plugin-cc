@@ -459,9 +459,81 @@ test("branch reviews show the commits of a submodule, also of a new one", { skip
   assert.match(content, /\+\+\+ b\/added\/new\.js\n[\s\S]*\+export const added = true;/);
   assert.doesNotMatch(content, /later/);
 
-  // Without its folder, only the superproject's diff is left.
+  // Without its repository, the review says that the diff is missing.
   fs.renameSync(path.join(sub, ".git"), path.join(sub, "moved"));
-  assert.match(collectReviewContext(cwd, target).content, /diff --git a\/lib\/sub b\/lib\/sub\n/);
+  assert.match(collectReviewContext(cwd, target).content, /diff --git a\/lib\/sub b\/lib\/sub\n[\s\S]*Submodule lib\/sub: its own diff is not available/);
+});
+
+test("a renamed submodule shows its changes only, and a missing commit is named", { skip: process.platform === "win32" }, () => {
+  const { cwd, sub } = makeNestedSubmodules();
+  const target = resolveReviewTarget(cwd, { scope: "working-tree" });
+  run("git", ["rm", "-q", "--cached", "lib/sub"], { cwd });
+  fs.renameSync(sub, path.join(cwd, "vendor"));
+  run("git", ["-c", "advice.addEmbeddedRepo=false", "add", "vendor"], { cwd });
+  assert.doesNotMatch(collectReviewContext(cwd, target).content, /vendor\/inner\.js/);
+
+  fs.writeFileSync(path.join(cwd, "vendor", "inner.js"), "export const value = 2;\n");
+  run("git", ["commit", "-am", "inner"], { cwd: path.join(cwd, "vendor") });
+  run("git", ["add", "vendor"], { cwd });
+  const { content } = collectReviewContext(cwd, target);
+  assert.match(content, /-export const value = 1;\n\+export const value = 2;/);
+  assert.doesNotMatch(content, /new file mode 100644/);
+
+  run("git", ["commit", "-m", "rename"], { cwd });
+  run("git", ["update-index", "--cacheinfo", `160000,${"12".repeat(20)},vendor`], { cwd });
+  assert.match(collectReviewContext(cwd, target).content, /Submodule vendor: its own diff is not available/);
+});
+
+test("a submodule whose diff fits after a cut is not listed as left out", () => {
+  const { cwd, sub } = makeNestedSubmodules();
+  fs.writeFileSync(path.join(cwd, "app.js"), `export const value = '${"z".repeat(5000)}';\n`);
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const value = 2;\n");
+  const context = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { maxInlineDiffBytes: 5200 });
+  assert.equal(context.inputMode, "truncated-diff");
+  // app.js leaves too little for the submodule.
+  assert.deepEqual(context.omittedFiles, ["lib/sub"]);
+
+  fs.writeFileSync(path.join(cwd, "app.js"), "export const value = 1;\n");
+  fs.writeFileSync(path.join(cwd, "a.js"), "a\n");
+  fs.writeFileSync(path.join(cwd, "b.js"), "b\n");
+  run("git", ["add", "a.js", "b.js"], { cwd });
+  run("git", ["commit", "-m", "more"], { cwd });
+  fs.writeFileSync(path.join(cwd, "a.js"), "changed\n");
+  fs.writeFileSync(path.join(cwd, "b.js"), "z".repeat(5000));
+  const roomy = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { maxInlineDiffBytes: 3000 });
+  assert.match(roomy.content, /\+export const value = 2;/);
+  assert.deepEqual(roomy.omittedFiles, ["b.js"]);
+});
+
+test("a folder that became a file does not stop a review", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.mkdirSync(path.join(cwd, "folder"));
+  fs.writeFileSync(path.join(cwd, "folder", "a.js"), "a\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  fs.rmSync(path.join(cwd, "folder"), { recursive: true });
+  fs.writeFileSync(path.join(cwd, "folder"), "now a file\n");
+  const { content } = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
+  assert.match(content, /deleted file mode 100644/);
+  assert.notEqual(snapshotWorkingTree(cwd), null);
+});
+
+test("without a base, collectNewCommits leaves out commits from before", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  const old = { ...process.env, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
+  fs.writeFileSync(path.join(cwd, "old.js"), "old\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "from before"], { cwd, env: old });
+  const since = Date.now() - 60000;
+  assert.equal(collectNewCommits(cwd, null, since, 8192), null);
+  fs.writeFileSync(path.join(cwd, "new.js"), "new\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "from now"], { cwd });
+  const commits = collectNewCommits(cwd, null, since, 8192);
+  assert.match(commits, /from now[\s\S]*\+new\n/);
+  assert.doesNotMatch(commits, /from before|\+old/);
 });
 
 test("collectReviewContext caps the commit log and the diff stat", () => {

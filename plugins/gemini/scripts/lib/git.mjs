@@ -106,73 +106,97 @@ function emptyTree(cwd) {
   return gitChecked(cwd, ["hash-object", "-t", "tree", "--stdin"], { input: "" }).stdout.trim();
 }
 
+function isFolder(file) {
+  try {
+    return fs.lstatSync(file).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a submodule has its repository, and no symlink on its path, which could lead elsewhere. */
+function isCheckedOut(directory) {
+  try {
+    return fs.realpathSync(directory) === directory && fs.existsSync(path.join(directory, ".git"));
+  } catch {
+    return false;
+  }
+}
+
+function hasCommit(cwd, id) {
+  const result = git(cwd, ["cat-file", "-e", `${id}^{commit}`]);
+  return !result.error && result.status === 0;
+}
+
 /**
  * The submodules among `files` that `git diff <revisions>` reports, each with its folder and the
- * revisions of its own diff. Only checked-out ones: the others have nothing to compare.
+ * revisions of its own diff, or null for one that is not checked out.
+ * @returns {{ file: string, directory: string, revisions: string[] | null }[]}
  */
 function listChangedSubmodules(cwd, revisions, files) {
   const root = fs.realpathSync(cwd);
-  const candidates = files.filter((file) => {
-    const directory = path.join(root, file);
-    try {
-      // Not through a symlink, which could lead out of the repository.
-      return fs.realpathSync(directory) === directory && fs.existsSync(path.join(directory, ".git"));
-    } catch {
-      return false;
-    }
-  });
-  if (candidates.length === 0) {
+  // Only a submodule is a folder. Without any, the diff below is not needed.
+  const folders = new Set(files.filter((file) => isFolder(path.join(root, file))));
+  if (folders.size === 0) {
     return [];
   }
-  const raw = gitChecked(cwd, ["--literal-pathspecs", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", ...revisions, "--", ...candidates]);
-  const fields = String(raw.stdout).split("\0");
-  // With one revision or none, git compares with the working tree.
-  const withWorkingTree = revisions.length < 2 && !revisions.includes("--cached");
-  const submodules = [];
+  const fields = String(gitChecked(cwd, ["diff", "--raw", "-z", "--no-abbrev", "--no-renames", ...revisions, "--"]).stdout).split("\0");
   // Each entry is ":<old mode> <new mode> <old id> <new id> <status>", then the path.
+  const entries = [];
   for (let index = 0; index + 1 < fields.length; index += 2) {
     const [oldMode, newMode, oldId, newId, status] = fields[index].slice(1).split(" ");
-    if (newMode !== SUBMODULE_MODE || status === "U") {
-      continue;
-    }
-    const directory = path.join(root, fields[index + 1]);
-    const from = oldMode === SUBMODULE_MODE ? oldId : emptyTree(directory);
-    submodules.push({ file: fields[index + 1], directory, revisions: withWorkingTree ? [from] : [from, newId] });
+    entries.push({ file: fields[index + 1], oldId: oldMode === SUBMODULE_MODE ? oldId : null, newId: newMode === SUBMODULE_MODE ? newId : null, status });
   }
-  return submodules;
+  const removedIds = entries.filter(({ oldId, newId }) => oldId && !newId).map(({ oldId }) => oldId);
+  // With one revision or none, git compares with the working tree.
+  const withWorkingTree = revisions.length < 2 && !revisions.includes("--cached");
+
+  return entries
+    .filter(({ file, newId, status }) => folders.has(file) && newId && status !== "U")
+    .map(({ file, oldId, newId }) => {
+      const directory = path.join(root, file);
+      if (!isCheckedOut(directory)) {
+        return { file, directory, revisions: null };
+      }
+      // A renamed submodule shows up as a new one next to a removed one with the same commits.
+      const from = oldId ?? removedIds.find((id) => id === newId) ?? removedIds.find((id) => hasCommit(directory, id)) ?? emptyTree(directory);
+      return { file, directory, revisions: withWorkingTree ? [from] : [from, newId] };
+    });
 }
 
 /**
  * Reads the diffs inside the changed submodules among `files`, within a budget. `--submodule=diff`
  * would do the same, but it starts a `git diff` of its own in each submodule, which runs external
- * diff programs and text converters whatever the options say. Returns the text and the submodules
- * whose diff is missing or cut short.
+ * diff programs and text converters whatever the options say. Returns the text, the submodules whose
+ * diff is missing or cut short for the budget (`omitted`), and those that are there in full (`shown`).
  */
 function readSubmoduleDiffs(cwd, revisions, files, budgetBytes, options = {}) {
   const { folder = "", extraOptions = [] } = options;
   const omitted = [];
+  const shown = [];
   let text = "";
-  for (const submodule of listChangedSubmodules(cwd, revisions, files)) {
+  for (const { file, directory, revisions: own } of listChangedSubmodules(cwd, revisions, files)) {
     const budget = budgetBytes - Buffer.byteLength(text, "utf8");
     if (budget <= 0) {
-      omitted.push(submodule.file);
+      omitted.push(file);
       continue;
     }
-    const inner = `${folder}${submodule.file}/`;
+    const inner = `${folder}${file}/`;
     try {
-      const own = readGitOutputWithinBudget(submodule.directory, ["diff", ...diffOptions(inner), ...extraOptions, ...submodule.revisions], budget);
-      const ownText = own.overflowed ? `${truncateUtf8(own.text, budget)}\n` : own.text;
-      const nestedFiles = listFilesZ(submodule.directory, ["diff", "--name-only", ...submodule.revisions]);
-      const nested = readSubmoduleDiffs(submodule.directory, submodule.revisions, nestedFiles, budget - Buffer.byteLength(ownText, "utf8"), { folder: inner, extraOptions });
-      text += ownText + nested.text;
-      if (own.overflowed || nested.omitted.length > 0) {
-        omitted.push(submodule.file);
+      if (!own) {
+        throw new Error("The submodule is not checked out.");
       }
+      const diff = readGitOutputWithinBudget(directory, ["diff", ...diffOptions(inner), ...extraOptions, ...own], budget);
+      text += diff.overflowed ? `${truncateUtf8(diff.text, budget)}\n` : diff.text;
+      const nestedFiles = listFilesZ(directory, ["diff", "--name-only", ...own]);
+      const nested = readSubmoduleDiffs(directory, own, nestedFiles, budgetBytes - Buffer.byteLength(text, "utf8"), { folder: inner, extraOptions });
+      text += nested.text;
+      (diff.overflowed || nested.omitted.length > 0 ? omitted : shown).push(file);
     } catch {
-      // Its commits were not fetched. The diff of the repository around it still names them.
+      text += `Submodule ${folder}${file}: its own diff is not available, for example because it is not checked out or its commits were not fetched.\n`;
     }
   }
-  return { text, omitted };
+  return { text, omitted, shown };
 }
 
 const DIFF_FILE_START = /^diff --(?:git|cc|combined) /gm;
@@ -242,6 +266,9 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes) {
 
     const complete = headers.slice(0, -1).map(({ line }) => line);
     for (const file of section.files) {
+      if (submodules.shown.includes(file)) {
+        continue;
+      }
       const isCut = Boolean(last) && isHeaderOf(last.line, file);
       if (isCut || !complete.some((line) => isHeaderOf(line, file))) {
         omitted.add(file);
@@ -631,13 +658,18 @@ export function collectNewCommits(cwd, baseCommit, since, maxBytes) {
     return null;
   }
   // git compares whole seconds.
-  const args = ["rev-list", "--count", `--since=${Math.floor(since / 1000)}`, baseCommit ? `${baseCommit}..${head}` : head];
-  const count = git(repoRoot, args);
-  if (count.error || count.status !== 0 || Number(count.stdout.trim()) === 0) {
+  const args = ["rev-list", `--since=${Math.floor(since / 1000)}`, baseCommit ? `${baseCommit}..${head}` : head];
+  const commits = git(repoRoot, args);
+  if (commits.error || commits.status !== 0 || !commits.stdout.trim()) {
     return null;
   }
-  if (baseCommit) {
-    return collectBranchContext(repoRoot, baseCommit, maxBytes).content;
+  // Without a base, the commits can still follow older ones, which were pulled in or are on a branch
+  // that was checked out since.
+  const oldest = commits.stdout.trim().split("\n").at(-1);
+  const parent = baseCommit ? null : git(repoRoot, ["rev-parse", "--verify", "--quiet", `${oldest}^`]);
+  const base = parent?.status === 0 ? parent.stdout.trim() : baseCommit;
+  if (base) {
+    return collectBranchContext(repoRoot, base, maxBytes).content;
   }
   const tree = emptyTree(repoRoot);
   const wholeHistory = { mergeBase: tree, commitRange: head, diffRevisions: [tree, head], reviewRange: head };

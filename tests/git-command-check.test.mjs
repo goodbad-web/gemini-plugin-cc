@@ -138,11 +138,38 @@ test("the commit check reads command substitutions as parts of a word", () => {
   }
 });
 
+test("quotes in here-documents and comments do not hide the commands after them", () => {
+  for (const [command, expected] of [
+    ["printf '%s' \"$(cat <<'EOF'\nDon't\nEOF\n)\" > n.md; git -C \"my dir\" push", "git push"],
+    ["gh pr create --body \"$(cat <<'EOF'\n- it's \"done\"\nEOF\n)\" && git -c \"user.name=A B\" commit -m x", "git commit"],
+    ["cat > n.md <<-\"EOF\"\n\tuse ` and \"\n\tEOF\ngit -C \"my dir\" push", "git push"],
+    ["cat <<A <<B\nit's\nA\nit's\nB\ngit -C \"my dir\" push", "git push"],
+    ["echo \"$(git status # don't care\n)\"; git -C \"my dir\" push", "git push"],
+    ["ls # it's\ngit -C \"my dir\" push", "git push"],
+    // A shell may read the text itself.
+    ["bash <<EOF\ngit push\nEOF", "git push"],
+    ["bash <<EOF\nit's\ngit push", "git push"],
+    ["echo $((1 << 2))\ngit push", "git push"],
+    ["ls # ; git push", "git push"],
+    ["git <#log push", "git push"]
+  ]) {
+    assert.equal(findGuardedGitCommand(command), expected, command);
+  }
+  for (const command of ["cat > n.md <<'EOF'\nDon't\nEOF\ngit -C \"my dir\" status", "echo a#b $# # done"]) {
+    assert.equal(findGuardedGitCommand(command), null, command);
+  }
+});
+
 test("the commit check tells git from an argument and an alias from a file name", () => {
   for (const [command, expected] of [
     ["echo push | xargs -n 1 git", "xargs git"],
     ["echo push | xargs -I {} -P4 /usr/bin/git --no-pager", "xargs git"],
     ["echo push | xargs env GIT_TRACE=1 git", "xargs git"],
+    ["echo push | xargs env -i git", "xargs git"],
+    ["echo push | xargs -n1 timeout 60 git", "xargs git"],
+    ["git clone -c alias.p=push . x", "git config alias.*"],
+    ["git clone --config alias.p=push . x", "git config alias.*"],
+    ["git clone --config=alias.p=push . x", "git config alias.*"],
     ["git --config-env=alias.c=NAME c", "git config alias.*"],
     ["git --config-env alias.c=NAME c", "git config alias.*"],
     ["git config set alias.c commit", "git config alias.*"],
@@ -157,7 +184,8 @@ test("the commit check tells git from an argument and an alias from a file name"
     "ls | xargs which git",
     "git add alias.ts",
     "git log -- alias.mjs",
-    "git -C alias.d status"
+    "git -C alias.d status",
+    "git clone . alias.d"
   ]) {
     assert.equal(findGuardedGitCommand(command), null, command);
   }

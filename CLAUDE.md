@@ -38,6 +38,7 @@ The flow is: slash command or subagent (Markdown) → `scripts/gemini-companion.
 - **Tool guard** (`lib/agy-guard.mjs`). agy has no per-run permission policy, so each run writes a `.agents/hooks.json` into its own folder and passes that with `--add-dir`. The modes are `read-only`, `write`, and `write-offline`.
   - The guard fails closed: a crashed hook denies the call, and an unknown tool in a read-only run marks the run `incomplete`.
   - A `PreInvocation` hook leaves a marker; without it at the first tool call, the run is stopped.
+  - `lib/git-command-check.mjs` finds commits and pushes in shell command lines for the guard.
   - The guard folder must lie where sandboxed commands cannot write: `.git`, else the plugin data folder, else temp as a last resort.
   - agy's tool names differ by version, so the tool sets in `agy-guard.mjs` keep old and new names. `agy.mjs` has its own sets for progress output.
   - The companion also compares the working tree or git refs before and after a run and adds warnings.

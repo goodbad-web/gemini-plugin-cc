@@ -29,6 +29,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
+import { findGuardedGitCommand } from "./git-command-check.mjs";
 import { PLUGIN_DATA_ENV } from "./state.mjs";
 
 const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
@@ -114,28 +115,6 @@ const SUBAGENT_TOOLS = new Set(["define_subagent", "invoke_subagent", "manage_su
 // Known tools that read no repository files. Read-only runs block them, and the review loses
 // nothing by it.
 const NON_READING_TOOLS = new Set(["ask_question", "ask_permission", "ask_custom_permission", "generate_image", "schedule", "send_message", "manage_inbox", "delete_knowledge"]);
-// Subcommands that create commits, move branches to them, or publish them. Plain `git commit` and
-// `git push` are the common ones; the others reach the same result.
-const GUARDED_GIT_SUBCOMMANDS = new Set([
-  "commit",
-  "commit-tree",
-  "merge",
-  "cherry-pick",
-  "revert",
-  "rebase",
-  "am",
-  "pull",
-  "update-ref",
-  "filter-branch",
-  "filter-repo",
-  "push",
-  "send-pack"
-]);
-// A word that defines a git alias, as in `-c alias.c=commit`, `git config alias.c commit`, or
-// GIT_CONFIG_KEY_0=alias.c: the alias could then run any of the subcommands above.
-const GIT_ALIAS_DEFINITION = /(?:^|=)alias\./i;
-// Global git options that take their value as the next argument.
-const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
 // Case-insensitive, so `path` or `file_path` count too if agy renames its arguments again.
 const PATH_ARG_PATTERN = /(?:path|file|directory|dir|cwd)$/i;
 const PATH_LIST_ARG_PATTERN = /(?:paths|files)$/i;
@@ -211,46 +190,6 @@ function toolPathValues(args) {
 
 function toolPaths(args, workspaceRoot) {
   return toolPathValues(args).map((value) => resolveToolPath(value, workspaceRoot));
-}
-
-function shellWords(segment) {
-  return segment
-    .trim()
-    .split(/\s+/)
-    // The shell removes quotes and backslashes, so `g\\it com''mit` still runs git commit.
-    .map((word) => word.replace(/["'\\]/g, ""))
-    .filter(Boolean);
-}
-
-/**
- * Returns the guarded git command (`git commit`, `git push`, `git merge`, ...) that the command line
- * runs, or `git config alias.*` when it defines a git alias, else null. The shell is approximated:
- * commands are split on control operators and quotes and backslashes are removed, so a nested
- * `sh -c "git push"` is caught too. Existing aliases, scripts, and commands built at run time
- * (`eval`, variables) are not, so this is a guardrail.
- */
-export function findGuardedGitCommand(commandLine) {
-  const segments = String(commandLine ?? "").split(/\|\||&&|\$\(|[;|&\n()`{}]/);
-  for (const segment of segments) {
-    const words = shellWords(segment);
-    if (words.some((word) => path.basename(word) === "git") && words.some((word) => GIT_ALIAS_DEFINITION.test(word))) {
-      return "git config alias.*";
-    }
-    for (let index = 0; index < words.length; index += 1) {
-      if (path.basename(words[index]) !== "git") {
-        continue;
-      }
-      let cursor = index + 1;
-      while (cursor < words.length && words[cursor].startsWith("-")) {
-        cursor += GIT_OPTIONS_WITH_VALUE.has(words[cursor]) ? 2 : 1;
-      }
-      const subcommand = words[cursor];
-      if (subcommand && GUARDED_GIT_SUBCOMMANDS.has(subcommand)) {
-        return `git ${subcommand}`;
-      }
-    }
-  }
-  return null;
 }
 
 const UNIDENTIFIED_CALL_REASON = "The tool guard could not identify the tool call, so it was blocked.";
@@ -407,7 +346,7 @@ function decideWrite(toolName, args, context) {
     if (commandText.includes(GUARD_DIR_PREFIX) || commandText.includes(context.guardDir)) {
       return deny(`Commands cannot touch the Gemini plugin's settings folders. Work in the repository, ${context.workspaceRoot}.`);
     }
-    const guarded = findGuardedGitCommand(commandText);
+    const guarded = findGuardedGitCommand(commandText, context.platform);
     if (guarded) {
       return deny(`The Gemini plugin blocks \`${guarded}\`. Leave your changes uncommitted; Claude Code reviews them in the working tree.`);
     }

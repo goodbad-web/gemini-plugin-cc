@@ -12,7 +12,6 @@ import {
   describeGuard,
   findAutoRunFiles,
   describeIncompleteRun,
-  findGuardedGitCommand,
   GUARD_FAILURE_DECISION,
   GUARD_DIR_PREFIX,
   GUARD_HOOK_NAME,
@@ -180,27 +179,6 @@ test("write runs with the web turned off deny web, browser, and MCP tools only",
   assert.match(decide("write-offline", root, guardDir, "run_command", { CommandLine: "git push" }).reason, /blocks `git push`/);
   // A call the guard cannot identify is blocked in every mode.
   assert.equal(decideToolCall({ mode: "write-offline", workspaceRoot: root, guardDir, toolCall: null })?.decision, "deny");
-});
-
-test("findGuardedGitCommand catches commit and push in common shell forms", () => {
-  const blocked = {
-    "git commit -m x": "git commit",
-    "git push": "git push",
-    "npm test && git push origin main": "git push",
-    "git -C repo -c user.name=x commit --amend": "git commit",
-    "git --no-pager --git-dir=.git push": "git push",
-    "/usr/bin/git commit": "git commit",
-    'sh -c "git add . && git commit -m wip"': "git commit",
-    "FOO=1 git push --force": "git push",
-    "echo start; git commit": "git commit",
-    "(cd sub && git push)": "git push"
-  };
-  for (const [command, expected] of Object.entries(blocked)) {
-    assert.equal(findGuardedGitCommand(command), expected, command);
-  }
-  for (const command of ["git status", "git log --grep commit", "git diff HEAD~1", "git show --stat", "echo committed", "npm run push-docs", "", null]) {
-    assert.equal(findGuardedGitCommand(command), null, String(command));
-  }
 });
 
 test("isInside treats the root itself as inside and siblings as outside", () => {
@@ -618,33 +596,6 @@ test("the guard folder goes where sandboxed commands cannot write", skipOnWindow
     assert.equal(chooseGuardParent(plain, { tmpdir: tmp, dataDir: path.join(tmp, "data") }).protected, false);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
-  }
-});
-
-test("the commit check covers commands that make, move, or publish commits, and git aliases", () => {
-  for (const [command, expected] of [
-    ["git commit-tree HEAD^{tree} -m x", "git commit-tree"],
-    ["git merge feature", "git merge"],
-    ["git cherry-pick abc123", "git cherry-pick"],
-    ["git revert HEAD", "git revert"],
-    ["git rebase -i main", "git rebase"],
-    ["git am < fix.patch", "git am"],
-    ["git pull origin main", "git pull"],
-    ["git update-ref refs/heads/main abc123", "git update-ref"],
-    ["git send-pack origin main", "git send-pack"],
-    // The shell drops quotes and backslashes.
-    ["g\\it commit -m x", "git commit"],
-    ["git com''mit -m x", "git commit"],
-    ["\"git\" \"push\"", "git push"],
-    // Aliases defined on the command line, in git config, or through the environment.
-    ["git -c alias.c=commit c -m x", "git config alias.*"],
-    ["git config --global alias.ci commit", "git config alias.*"],
-    ["GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.c GIT_CONFIG_VALUE_0=commit git c", "git config alias.*"]
-  ]) {
-    assert.equal(findGuardedGitCommand(command), expected, command);
-  }
-  for (const command of ["git log --oneline", "git merge-base HEAD main", "git status", "git diff --stat", "echo alias.x", "git stash"]) {
-    assert.equal(findGuardedGitCommand(command), null, command);
   }
 });
 

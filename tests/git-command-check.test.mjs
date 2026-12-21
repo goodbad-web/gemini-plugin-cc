@@ -146,6 +146,9 @@ test("quotes in here-documents and comments do not hide the commands after them"
     ["cat <<A <<B\nit's\nA\nit's\nB\ngit -C \"my dir\" push", "git push"],
     ["echo \"$(git status # don't care\n)\"; git -C \"my dir\" push", "git push"],
     ["ls # it's\ngit -C \"my dir\" push", "git push"],
+    // bash takes the parenthesis on the delimiter's line, and a body after the one that closes.
+    ['x="$(cat <<EOF\nfoo\nEOF)"; git -C "my dir" push', "git push"],
+    ["(cat <<'EOF') > /dev/null\na lone \"\nEOF\ngit -C \"my dir\" push", "git push"],
     // A shell may read the text itself.
     ["bash <<EOF\ngit push\nEOF", "git push"],
     ["bash <<EOF\nit's\ngit push", "git push"],
@@ -155,8 +158,8 @@ test("quotes in here-documents and comments do not hide the commands after them"
   ]) {
     assert.equal(findGuardedGitCommand(command), expected, command);
   }
-  for (const command of ["cat > n.md <<'EOF'\nDon't\nEOF\ngit -C \"my dir\" status", "echo a#b $# # done"]) {
-    assert.equal(findGuardedGitCommand(command), null, command);
+  for (const command of ["cat > n.md <<'EOF'\nDon't\nEOF\ngit -C \"my dir\" status", "echo a#b $# # done", `ls ${"#".repeat(50000)}`, `ls${" # a".repeat(20000)}`]) {
+    assert.equal(findGuardedGitCommand(command), null, command.slice(0, 80));
   }
 });
 
@@ -170,6 +173,7 @@ test("the commit check tells git from an argument and an alias from a file name"
     ["git clone -c alias.p=push . x", "git config alias.*"],
     ["git clone --config alias.p=push . x", "git config alias.*"],
     ["git clone --config=alias.p=push . x", "git config alias.*"],
+    ["git clone -qc alias.p=push . x", "git config alias.*"],
     ["git --config-env=alias.c=NAME c", "git config alias.*"],
     ["git --config-env alias.c=NAME c", "git config alias.*"],
     ["git config set alias.c commit", "git config alias.*"],

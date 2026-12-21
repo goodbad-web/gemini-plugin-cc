@@ -159,7 +159,7 @@ function listChangedSubmodules(cwd, revisions, files) {
         return { file, directory, revisions: null };
       }
       // A renamed submodule shows up as a new one next to a removed one with the same commits.
-      const from = oldId ?? removedIds.find((id) => id === newId) ?? removedIds.find((id) => hasCommit(directory, id)) ?? emptyTree(directory);
+      const from = oldId ?? removedIds.find((id) => id === newId) ?? removedIds.find((id) => hasCommit(directory, id)) ?? emptyTree(cwd);
       return { file, directory, revisions: withWorkingTree ? [from] : [from, newId] };
     });
 }
@@ -191,7 +191,11 @@ function readSubmoduleDiffs(cwd, revisions, files, budgetBytes, options = {}) {
       const nestedFiles = listFilesZ(directory, ["diff", "--name-only", ...own]);
       const nested = readSubmoduleDiffs(directory, own, nestedFiles, budgetBytes - Buffer.byteLength(text, "utf8"), { folder: inner, extraOptions });
       text += nested.text;
-      (diff.overflowed || nested.omitted.length > 0 ? omitted : shown).push(file);
+      if (diff.overflowed || nested.omitted.length > 0) {
+        omitted.push(file);
+      } else if (diff.text || nested.text) {
+        shown.push(file);
+      }
     } catch {
       text += `Submodule ${folder}${file}: its own diff is not available, for example because it is not checked out or its commits were not fetched.\n`;
     }

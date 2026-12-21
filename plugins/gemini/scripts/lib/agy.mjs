@@ -919,11 +919,12 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
     };
   }
 
-  // An error over several lines, such as JSON, can carry the busy wording on another line than the
-  // status. Without a result, agy's error is on stderr.
+  // A JSON error over several lines can carry the busy wording on another line than the status.
+  // Without a result it is on stderr, among lines that have nothing to do with it.
+  const errorText = resultError || (/\{[\s\S]*\}/.exec(diagnostics)?.[0] ?? "");
   const quotaLine =
     firstLineMatching(diagnostics, /quota|rate limit|exhausted your capacity|\bresets (?:in|after)\b/i) ??
-    (BUSY_SERVER.test(resultError || diagnostics) ? null : firstLineMatching(diagnostics, /RESOURCE_EXHAUSTED|\b429\b/i, BUSY_SERVER));
+    (BUSY_SERVER.test(errorText) ? null : firstLineMatching(diagnostics, /RESOURCE_EXHAUSTED|\b429\b/i, BUSY_SERVER));
   if (quotaLine) {
     // agy counts quota per model group (all Gemini models share one), not per model.
     const detail = shorten(quotaLine, 240);

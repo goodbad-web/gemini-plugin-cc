@@ -503,6 +503,12 @@ test("a submodule whose diff fits after a cut is not listed as left out", () => 
   const roomy = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { maxInlineDiffBytes: 3000 });
   assert.match(roomy.content, /\+export const value = 2;/);
   assert.deepEqual(roomy.omittedFiles, ["b.js"]);
+
+  // A new commit without a change inside shows only in the diff around it, which was cut.
+  run("git", ["checkout", "inner.js"], { cwd: sub });
+  run("git", ["commit", "--allow-empty", "-m", "empty"], { cwd: sub });
+  const empty = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }), { maxInlineDiffBytes: 3000 });
+  assert.deepEqual(empty.omittedFiles, ["b.js", "lib/sub"]);
 });
 
 test("a folder that became a file does not stop a review", () => {

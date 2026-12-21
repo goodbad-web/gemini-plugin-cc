@@ -33,7 +33,7 @@ const GUARDED_GIT_ACTIONS = Object.freeze({
 const GIT_ALIAS_SETTING = /^alias\./i;
 const GIT_ALIAS_DEFINED = "git config alias.*";
 // Two words of a `git clone` that define one, as in `-c alias.c=commit` or `--config=alias.c=commit`.
-const GIT_CLONE_ALIAS = /(?:^(?:-c|--config) | -c| --config=)alias\./i;
+const GIT_CLONE_ALIAS = /(?:^(?:-[a-z]*c|--conf[a-z]*) | -[a-z]*c| --conf[a-z]*=)alias\./i;
 // The same through the environment, which may be set in an earlier command.
 const GIT_ALIAS_ENVIRONMENT = /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*alias\./i;
 // Global git options that take their value as the next argument.
@@ -83,15 +83,21 @@ function readBackticks(text, start, inDoubleQuotes) {
   return { value: text.slice(start, end).replace(inDoubleQuotes ? /\\([\\`$"])/g : /\\([\\`$])/g, "$1"), end: end + 1 };
 }
 
-/** Reads the here-document that starts at `start`, up to the line with its delimiter. */
-function readHeredoc(text, start, { delimiter, stripTabs }) {
+/**
+ * Reads the here-document that starts at `start`, up to the line with its delimiter. In a
+ * substitution, bash also ends it at a delimiter right before the closing parenthesis.
+ */
+function readHeredoc(text, start, { delimiter, stripTabs }, inParentheses) {
   let line = start;
   while (line < text.length) {
     const newline = text.indexOf("\n", line);
     const end = newline < 0 ? text.length : newline;
-    const content = text.slice(line, end);
-    if ((stripTabs ? content.replace(/^\t+/, "") : content) === delimiter) {
+    const content = stripTabs ? text.slice(line, end).replace(/^\t+/, "") : text.slice(line, end);
+    if (content === delimiter) {
       return { value: text.slice(start, line), end: Math.min(end + 1, text.length) };
+    }
+    if (inParentheses && content.startsWith(delimiter) && /^[ \t]*\)/.test(content.slice(delimiter.length))) {
+      return { value: text.slice(start, line), end: text.indexOf(")", end - content.length + delimiter.length) };
     }
     line = end + 1;
   }
@@ -111,22 +117,24 @@ export function splitShellCommands(commandLine) {
   /** @type {{ words: string[], redirected: string[] }[]} */
   const commands = [];
   // `$IFS` is a common stand-in for a space.
-  readCommands(String(commandLine ?? "").replace(/\$(?:\{IFS\}|IFS\b)/g, " "), 0, false, commands);
+  readCommands(String(commandLine ?? "").replace(/\$(?:\{IFS\}|IFS\b)/g, " "), 0, commands);
   return commands;
 }
 
 /**
  * Adds the commands from `start` on to `commands` and returns where they end: after the closing
- * parenthesis when `inParentheses`, else at the end of the text.
+ * parenthesis when `inParentheses`, else at the end of the text. `heredocs` are the here-documents
+ * that start at the next line, which may come after the parenthesis.
+ * @param {{ inParentheses?: boolean, inComment?: boolean, heredocs?: { delimiter: string, stripTabs: boolean }[] }} [options]
  */
-function readCommands(text, start, inParentheses, commands) {
+function readCommands(text, start, commands, options = {}) {
+  const { inParentheses = false, inComment = false, heredocs = [] } = options;
   let current = { words: [], redirected: [] };
   let word = "";
   let inWord = false;
   let nextIsRedirected = false;
-  /** The here-document whose delimiter is the next word, and those that start at the next line. */
+  /** The here-document whose delimiter is the next word. */
   let openHeredoc = null;
-  let heredocs = [];
 
   const endWord = () => {
     if (inWord) {
@@ -154,10 +162,10 @@ function readCommands(text, start, inParentheses, commands) {
   const readSubstitution = (inDoubleQuotes) => {
     if (text[index] === "`") {
       const { value, end } = readBackticks(text, index + 1, inDoubleQuotes);
-      readCommands(value, 0, false, commands);
+      readCommands(value, 0, commands);
       index = end;
     } else if (text[index + 1] === "(" && (text[index] === "$" || (!inDoubleQuotes && /[<>]/.test(text[index])))) {
-      index = readCommands(text, index + 2, true, commands);
+      index = readCommands(text, index + 2, commands, { inParentheses: true, inComment, heredocs });
     } else {
       return false;
     }
@@ -218,17 +226,17 @@ function readCommands(text, start, inParentheses, commands) {
         openHeredoc = { stripTabs };
         index += stripTabs ? 1 : 0;
       }
-    } else if (char === "#" && !inWord && !nextIsRedirected) {
+    } else if (char === "#" && !inWord && !nextIsRedirected && !inComment) {
       const newline = text.indexOf("\n", index);
       const end = newline < 0 ? text.length : newline;
-      readCommands(text.slice(index + 1, end), 0, false, commands);
+      readCommands(text.slice(index + 1, end), 0, commands, { inComment: true });
       index = end;
     } else if (char === "&" && next === ">") {
       endWord();
       index += 1;
     } else if (char === "(") {
       endCommand();
-      index = readCommands(text, index + 1, true, commands);
+      index = readCommands(text, index + 1, commands, { inParentheses: true, inComment, heredocs });
     } else if (/[;|&\n)]/.test(char)) {
       endCommand();
       index += 1;
@@ -236,12 +244,11 @@ function readCommands(text, start, inParentheses, commands) {
         return index;
       }
       if (char === "\n") {
-        for (const heredoc of heredocs) {
-          const { value, end } = readHeredoc(text, index, heredoc);
-          readCommands(value, 0, false, commands);
+        for (const heredoc of heredocs.splice(0)) {
+          const { value, end } = readHeredoc(text, index, heredoc, inParentheses);
+          readCommands(value, 0, commands);
           index = end;
         }
-        heredocs = [];
       }
     } else if (/\s/.test(char)) {
       endWord();

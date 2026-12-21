@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
+import { enqueueDetachedJob } from "../plugins/gemini/scripts/companion/job-runner.mjs";
 import { readStoredJob, reconcileStaleJobs, stopJobProcesses } from "../plugins/gemini/scripts/lib/job-control.mjs";
 import { processIdentity } from "../plugins/gemini/scripts/lib/process.mjs";
 import { listJobs, upsertJob, writeJobFile } from "../plugins/gemini/scripts/lib/state.mjs";
@@ -48,6 +49,21 @@ test("a queued job whose worker was never started does not stay queued", () => {
 
   assert.deepEqual(reconcileStaleJobs(workspace), ["task-lost"]);
   assert.equal(listJobs(workspace).find((job) => job.id === "task-new").status, "queued");
+});
+
+test("a job whose worker cannot be started is marked failed with the reason", async () => {
+  const workspace = makeTempDir();
+  const job = { id: "task-unstartable", title: "Gemini Task", jobClass: "task", workspaceRoot: workspace };
+  const { execPath } = process;
+  process.execPath = "/nonexistent/node";
+  try {
+    await assert.rejects(enqueueDetachedJob(workspace, job, { prompt: "x" }), /Could not start the worker for this Gemini job: .*ENOENT/);
+  } finally {
+    process.execPath = execPath;
+  }
+  const [record] = listJobs(workspace);
+  assert.equal(record.status, "failed");
+  assert.match(record.errorMessage, /ENOENT/);
 });
 
 test("stopJobProcesses leaves a pid alone that belongs to another process", { skip: process.platform === "win32" }, () => {

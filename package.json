@@ -32,6 +32,7 @@
     "check-version": "node scripts/bump-version.mjs --check",
     "build": "tsc -p tsconfig.json",
     "test": "node --test tests/*.test.mjs",
+    "test:portable": "node --test tests/args.test.mjs tests/bump-version.test.mjs tests/commands.test.mjs tests/git.test.mjs tests/git-command-check.test.mjs tests/job-control.test.mjs tests/model-spec.test.mjs tests/process.test.mjs tests/quota.test.mjs tests/render.test.mjs tests/state.test.mjs",
     "test:live": "node --test --test-concurrency=1 tests/live/*.live.mjs"
   },
   "devDependencies": {

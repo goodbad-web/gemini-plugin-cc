@@ -21,7 +21,7 @@ claude plugin validate --strict .
 claude plugin validate --strict plugins/gemini
 ```
 
-There is no linter. CI runs the tests, type check, version check, and both validations.
+There is no linter. CI runs the tests, type check, version check, and both validations, and on Windows the type check and `npm run test:portable`, the test files that need no fake agy (listed in `package.json`).
 
 If this plugin is installed, its SessionStart hook exports `GEMINI_COMPANION_PLUGIN_DATA` into Claude Code's Bash calls, which moves job state and the guard folder. A test file that uses either must delete the variable at the top, as `tests/agy.test.mjs`, `tests/runtime.test.mjs`, and `tests/state.test.mjs` do.
 

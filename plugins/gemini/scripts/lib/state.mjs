@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { processAlive } from "./process.mjs";
 import { resolveSettingsRoot, resolveWorkspaceRoot } from "./workspace.mjs";
 
 const STATE_VERSION = 1;
@@ -19,12 +20,18 @@ const STATE_FILE_NAME = "state.json";
 // Settings that apply to every repository. Per-repository settings live in state.json.
 const SHARED_SETTINGS_FILE_NAME = "settings.json";
 const JOBS_DIR_NAME = "jobs";
+// How many finished jobs are kept. The stop hook's reviews have their own limit: one runs after
+// every turn, so they would otherwise push the user's results out.
 const MAX_JOBS = 50;
+const MAX_GATE_JOBS = 10;
+/** The class of the stop hook's own reviews. They show in the status, but no command picks one unless it is named. */
+export const GATE_JOB_CLASS = "gate";
 // Background workers, foreground commands, and hooks all update state.json. Writes go through a
 // temporary file and a rename so a reader never sees a half-written file, and read-modify-write
 // updates hold a lock so concurrent updates do not drop each other's changes.
 const LOCK_DIR_NAME = "state.lock";
 const LOCK_OWNER_FILE = "owner";
+const LOCK_BREAKER_DIR_NAME = "state.lock.break";
 // A dead owner's lock is broken at once; a live owner's only after LOCK_STALE_MS. Updates take
 // milliseconds, so waiting LOCK_TIMEOUT_MS only happens on a machine that is badly overloaded.
 const LOCK_TIMEOUT_MS = 60000;
@@ -86,28 +93,50 @@ export function writeFileAtomic(filePath, content) {
   }
 }
 
-function processAlive(pid) {
+function readLockOwner(lockDir) {
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === "EPERM";
+    return Number(fs.readFileSync(path.join(lockDir, LOCK_OWNER_FILE), "utf8"));
+  } catch {
+    // The owner may not have written its pid yet.
+    return Number.NaN;
   }
 }
 
 /** True when the lock's owner died, or when it has been held for longer than it ever should. */
 function lockIsAbandoned(lockDir) {
   const age = Date.now() - fs.statSync(lockDir).mtimeMs;
-  let owner = Number.NaN;
-  try {
-    owner = Number(fs.readFileSync(path.join(lockDir, LOCK_OWNER_FILE), "utf8"));
-  } catch {
-    // The owner may not have written its pid yet.
-  }
+  const owner = readLockOwner(lockDir);
   if (Number.isInteger(owner) && owner > 0) {
     return !processAlive(owner) || age > LOCK_STALE_MS;
   }
   return age > LOCK_OWNERLESS_MS;
+}
+
+/**
+ * Removes an abandoned lock. Only one process at a time may do that, and it checks the lock again:
+ * another waiter may have removed the lock and taken it since this one looked.
+ * @returns {boolean} whether the lock was removed
+ */
+function breakAbandonedLock(lockDir) {
+  const breakerDir = path.join(path.dirname(lockDir), LOCK_BREAKER_DIR_NAME);
+  try {
+    fs.mkdirSync(breakerDir);
+  } catch (error) {
+    // Breaking a lock takes milliseconds, so an old folder is from a process that died doing it.
+    if (error?.code === "EEXIST" && Date.now() - fs.statSync(breakerDir).mtimeMs > LOCK_STALE_MS) {
+      fs.rmSync(breakerDir, { recursive: true, force: true });
+    }
+    return false;
+  }
+  try {
+    if (!lockIsAbandoned(lockDir)) {
+      return false;
+    }
+    fs.rmSync(lockDir, { recursive: true, force: true });
+    return true;
+  } finally {
+    fs.rmSync(breakerDir, { recursive: true, force: true });
+  }
 }
 
 /**
@@ -132,8 +161,7 @@ function withStateLock(cwd, fn) {
         throw error;
       }
       try {
-        if (lockIsAbandoned(lockDir)) {
-          fs.rmSync(lockDir, { recursive: true, force: true });
+        if (lockIsAbandoned(lockDir) && breakAbandonedLock(lockDir)) {
           continue;
         }
       } catch {
@@ -148,7 +176,9 @@ function withStateLock(cwd, fn) {
   try {
     return fn();
   } finally {
-    if (acquired) {
+    // A lock held for too long may have been broken and may belong to another process by now.
+    const owner = acquired ? readLockOwner(lockDir) : Number.NaN;
+    if (acquired && !(owner > 0 && owner !== process.pid)) {
       fs.rmSync(lockDir, { recursive: true, force: true });
     }
   }
@@ -215,10 +245,29 @@ export function loadState(cwd) {
   }
 }
 
+export function isActiveJob(job) {
+  return job?.status === "queued" || job?.status === "running";
+}
+
+export function sortJobsNewestFirst(jobs) {
+  return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
+}
+
+/** Drops the oldest finished jobs. Active ones always stay: their worker and `cancel` need the record. */
 function pruneJobs(jobs) {
-  return [...jobs]
-    .sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")))
-    .slice(0, MAX_JOBS);
+  let userJobs = 0;
+  let gateJobs = 0;
+  return sortJobsNewestFirst(jobs).filter((job) => {
+    if (isActiveJob(job)) {
+      return true;
+    }
+    if (job.jobClass === GATE_JOB_CLASS) {
+      gateJobs += 1;
+      return gateJobs <= MAX_GATE_JOBS;
+    }
+    userJobs += 1;
+    return userJobs <= MAX_JOBS;
+  });
 }
 
 function removeFileIfExists(filePath) {
@@ -230,7 +279,9 @@ function removeFileIfExists(filePath) {
 export function saveState(cwd, state) {
   const previousJobs = loadState(cwd).jobs;
   ensureStateDir(cwd);
-  const nextJobs = pruneJobs(state.jobs ?? []);
+  // The request holds the whole prompt. Only the worker needs it, from the job's own file; here it
+  // would be read and written again with every progress update of every job.
+  const nextJobs = pruneJobs(state.jobs ?? []).map(({ request: _request, ...job }) => job);
   const nextState = {
     version: STATE_VERSION,
     config: {
@@ -303,6 +354,36 @@ export function upsertJob(cwd, jobPatch) {
       updatedAt: timestamp
     };
   });
+}
+
+/**
+ * Changes a job's record and its own file under the state lock, if `when` holds for the record as it
+ * stands then. Cancel, the worker, SessionEnd, and the check for dead workers can all act on one
+ * job at the same time; this way the first one that ends it wins. `filePatch` goes into the job's
+ * file only, for example the result.
+ * @param {(job: any) => boolean} when
+ * @returns {{ previous: any, job: any } | null} null when the job is gone or `when` does not hold
+ */
+export function transitionJob(cwd, jobId, when, patch, filePatch = {}) {
+  let outcome = null;
+  updateState(cwd, (state) => {
+    const index = state.jobs.findIndex((job) => job.id === jobId);
+    const previous = state.jobs[index];
+    if (!previous || !when(previous)) {
+      return;
+    }
+    const job = { ...previous, ...patch, updatedAt: nowIso() };
+    state.jobs[index] = job;
+    let stored = previous;
+    try {
+      stored = readJobFile(resolveJobFile(cwd, jobId));
+    } catch {
+      // Without a readable file, the record is all that is known.
+    }
+    writeJobFile(cwd, jobId, { ...stored, ...patch, updatedAt: job.updatedAt, ...filePatch });
+    outcome = { previous, job };
+  });
+  return outcome;
 }
 
 export function listJobs(cwd) {

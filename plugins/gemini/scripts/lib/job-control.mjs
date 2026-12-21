@@ -1,34 +1,32 @@
 import fs from "node:fs";
 
-import { describeSandbox } from "./agy.mjs";
-import { getConfig, listJobs, readJobFile, resolveJobFile, updateState, writeJobFile } from "./state.mjs";
+import { describeSandbox, terminateAgyProcessTrees } from "./agy.mjs";
+import { isSameProcess, processAlive, terminateProcessTree } from "./process.mjs";
+import { GATE_JOB_CLASS, getConfig, isActiveJob, listJobs, readJobFile, resolveJobFile, sortJobsNewestFirst, transitionJob } from "./state.mjs";
 import { SESSION_ID_ENV } from "./tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./workspace.mjs";
 
 export const DEFAULT_MAX_STATUS_JOBS = 8;
 export const DEFAULT_MAX_PROGRESS_LINES = 4;
 
-/** The class of the stop hook's own reviews. They show in the status, but no command picks one unless it is named. */
-export const GATE_JOB_CLASS = "gate";
+// A command that dies between recording a job and starting its worker leaves a job without a pid.
+const QUEUED_WITHOUT_WORKER_MS = 60000;
 
 function isUserJob(job) {
   return job.jobClass !== GATE_JOB_CLASS;
 }
 
-export function sortJobsNewestFirst(jobs) {
-  return [...jobs].sort((left, right) => String(right.updatedAt ?? "").localeCompare(String(left.updatedAt ?? "")));
-}
-
-function getCurrentSessionId(options = {}) {
+export function getCurrentSessionId(options = {}) {
   return options.env?.[SESSION_ID_ENV] ?? process.env[SESSION_ID_ENV] ?? null;
 }
 
-function filterJobsForCurrentSession(jobs, options = {}) {
-  const sessionId = getCurrentSessionId(options);
-  if (!sessionId) {
-    return jobs;
-  }
-  return jobs.filter((job) => job.sessionId === sessionId);
+/** Outside a Claude session there is no session id, and all jobs of the repository count. */
+export function filterJobsForSession(jobs, sessionId) {
+  return sessionId ? jobs.filter((job) => job.sessionId === sessionId) : jobs;
+}
+
+export function filterJobsForCurrentSession(jobs, options = {}) {
+  return filterJobsForSession(jobs, getCurrentSessionId(options));
 }
 
 function getJobTypeLabel(job) {
@@ -166,7 +164,7 @@ export function enrichJob(job, options = {}) {
     ...job,
     kindLabel: getJobTypeLabel(job),
     progressPreview:
-      job.status === "queued" || job.status === "running" || job.status === "failed"
+      isActiveJob(job) || job.status === "failed"
         ? readJobProgressPreview(job.logFile, maxProgressLines)
         : [],
     elapsed: formatElapsedDuration(job.startedAt ?? job.createdAt, job.completedAt ?? null),
@@ -185,17 +183,14 @@ export function enrichJob(job, options = {}) {
 export const STALE_JOB_MESSAGE =
   "The Gemini job's process exited without finishing, for example after a restart, a crash, or a killed terminal.";
 
-export function processAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return error?.code === "EPERM";
-  }
-}
-
 function isStale(job) {
-  return (job.status === "queued" || job.status === "running") && Number.isInteger(job.pid) && job.pid > 0 && !processAlive(job.pid);
+  if (!isActiveJob(job)) {
+    return false;
+  }
+  if (Number.isInteger(job.pid) && job.pid > 0) {
+    return !processAlive(job.pid) || !isSameProcess(job.pid, job.pidIdentity);
+  }
+  return job.status === "queued" && Date.now() - Date.parse(job.createdAt) > QUEUED_WITHOUT_WORKER_MS;
 }
 
 /**
@@ -203,27 +198,47 @@ function isStale(job) {
  * cleaning up does not stay "running" forever and block resuming. Returns the ids it changed.
  */
 export function reconcileStaleJobs(workspaceRoot) {
-  if (!listJobs(workspaceRoot).some(isStale)) {
-    return [];
-  }
+  const staleJobs = listJobs(workspaceRoot).filter(isStale);
   const completedAt = new Date().toISOString();
-  const staleIds = [];
-  updateState(workspaceRoot, (state) => {
-    for (const job of state.jobs) {
-      // Check again under the lock: the job may have finished in the meantime.
-      if (isStale(job)) {
-        Object.assign(job, { status: "failed", phase: "failed", pid: null, geminiPid: null, completedAt, updatedAt: completedAt, errorMessage: STALE_JOB_MESSAGE });
-        staleIds.push(job.id);
+  return staleJobs
+    .filter((job) =>
+      // Checked again under the lock: the job may have finished in the meantime.
+      transitionJob(workspaceRoot, job.id, isStale, {
+        status: "failed",
+        phase: "failed",
+        pid: null,
+        geminiPid: null,
+        completedAt,
+        errorMessage: STALE_JOB_MESSAGE
+      })
+    )
+    .map((job) => job.id);
+}
+
+/**
+ * Stops the workers and Gemini process groups of jobs, given their records from before they were
+ * ended. Everything is signalled before the one wait they share, so many jobs take no longer than
+ * one. A pid that now belongs to another process is left alone.
+ * @returns {{ geminiPid: number | null, geminiStop: { attempted: boolean, delivered: boolean, escalated: boolean, error?: any }, error: any }[]}
+ */
+export function stopJobProcesses(jobs, options = {}) {
+  // The companion goes first, so it can shut Gemini down itself.
+  const workerErrors = jobs.map((job) => {
+    try {
+      if (isSameProcess(job.pid, job.pidIdentity)) {
+        terminateProcessTree(job.pid, options);
       }
+      return null;
+    } catch (error) {
+      return error;
     }
   });
-  for (const id of staleIds) {
-    const stored = readStoredJob(workspaceRoot, id);
-    if (stored && (stored.status === "queued" || stored.status === "running")) {
-      writeJobFile(workspaceRoot, id, { ...stored, status: "failed", phase: "failed", pid: null, geminiPid: null, completedAt, errorMessage: STALE_JOB_MESSAGE });
-    }
-  }
-  return staleIds;
+  const geminiPids = jobs.map((job) => (isSameProcess(job.geminiPid, job.geminiPidIdentity) ? job.geminiPid ?? null : null));
+  return terminateAgyProcessTrees(geminiPids, options).map((geminiStop, index) => ({
+    geminiPid: geminiPids[index],
+    geminiStop,
+    error: workerErrors[index] ?? geminiStop.error ?? null
+  }));
 }
 
 export function readStoredJob(workspaceRoot, jobId) {
@@ -265,14 +280,14 @@ export function buildStatusSnapshot(cwd, options = {}) {
   const maxProgressLines = options.maxProgressLines ?? DEFAULT_MAX_PROGRESS_LINES;
 
   const running = jobs
-    .filter((job) => job.status === "queued" || job.status === "running")
+    .filter(isActiveJob)
     .map((job) => enrichJob(job, { maxProgressLines }));
 
-  const latestFinishedRaw = jobs.find((job) => isUserJob(job) && job.status !== "queued" && job.status !== "running") ?? null;
+  const latestFinishedRaw = jobs.find((job) => isUserJob(job) && !isActiveJob(job)) ?? null;
   const latestFinished = latestFinishedRaw ? enrichJob(latestFinishedRaw, { maxProgressLines }) : null;
 
   const recent = (options.all ? jobs : jobs.slice(0, maxJobs))
-    .filter((job) => job.status !== "queued" && job.status !== "running" && job.id !== latestFinished?.id)
+    .filter((job) => !isActiveJob(job) && job.id !== latestFinished?.id)
     .map((job) => enrichJob(job, { maxProgressLines }));
 
   return {
@@ -309,7 +324,7 @@ export function resolveResultJob(cwd, reference) {
     // Match the id against every job first, so a job that is still running says so instead of
     // "No job found".
     const job = matchJobReference(jobs, reference);
-    if (job.status === "queued" || job.status === "running") {
+    if (isActiveJob(job)) {
       throw new Error(`Job ${job.id} is still ${job.status}. Wait for it and read the result with /gemini:result ${job.id} --wait.`);
     }
     return { workspaceRoot, job };
@@ -325,7 +340,7 @@ export function resolveResultJob(cwd, reference) {
     return { workspaceRoot, job: selected };
   }
 
-  const active = matchJobReference(jobs, reference, (job) => job.status === "queued" || job.status === "running");
+  const active = matchJobReference(jobs, reference, isActiveJob);
   if (active) {
     throw new Error(`Job ${active.id} is still ${active.status}. Wait for it and read the result with /gemini:result ${active.id} --wait.`);
   }
@@ -350,7 +365,7 @@ export function resolveOnlyActiveJob(cwd, command, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
   const activeJobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), options)).filter(
-    (job) => isUserJob(job) && (job.status === "queued" || job.status === "running")
+    (job) => isUserJob(job) && isActiveJob(job)
   );
   if (activeJobs.length > 1) {
     throw new Error(`Multiple Gemini jobs are active: ${describeJobChoices(activeJobs)}. Pass a job id to ${command}.`);
@@ -380,7 +395,7 @@ export function resolveCancelableJob(cwd, reference, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot));
-  const activeJobs = jobs.filter((job) => job.status === "queued" || job.status === "running");
+  const activeJobs = jobs.filter(isActiveJob);
 
   if (reference) {
     const selected = matchJobReference(activeJobs, reference);

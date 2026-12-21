@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, flagValue, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { resolveStateDir, updateState, upsertJob, writeJobFile } from "../plugins/gemini/scripts/lib/state.mjs";
+import { isActiveJob, listJobs, resolveStateDir, transitionJob, updateState, upsertJob, writeJobFile } from "../plugins/gemini/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const PLUGIN_ROOT = path.join(ROOT, "plugins", "gemini");
@@ -1237,6 +1237,53 @@ test("cancel stops a background task and its agy process group", async () => {
   assert.equal(snapshot.job.status, "cancelled");
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal(JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job.status, "cancelled");
+});
+
+test("a job cancelled before its worker starts never runs", () => {
+  const repo = makeRepo();
+  const { binDir, env } = setupFake();
+  const job = { id: "task-early", status: "queued", jobClass: "task", kind: "task", title: "Gemini Task", pid: null, workspaceRoot: repo, createdAt: new Date().toISOString(), request: { cwd: repo, prompt: "too late", jobId: "task-early" } };
+  writeJobFile(repo, job.id, job);
+  upsertJob(repo, job);
+  assert.equal(companion(["cancel", job.id], { cwd: repo, env }).status, 0);
+
+  const worker = companion(["task-worker", "--cwd", repo, "--job-id", job.id], { cwd: repo, env });
+
+  assert.equal(worker.status, 0, worker.stderr);
+  assert.equal(readFakeAgyState(binDir)?.invocations?.some((invocation) => invocation.prompt?.includes("too late")) ?? false, false);
+  assert.equal(JSON.parse(companion(["status", job.id, "--json"], { cwd: repo, env }).stdout).job.status, "cancelled");
+});
+
+test("a worker that nobody could signal stops once its job is cancelled", { skip: process.platform === "win32" }, async () => {
+  const repo = makeRepo();
+  const { env } = setupFake("slow-task");
+  const launched = JSON.parse(companion(["task", "--background", "--json", "slow"], { cwd: repo, env }).stdout);
+  const running = await waitFor(() => {
+    const job = JSON.parse(companion(["status", launched.jobId, "--json"], { cwd: repo, env }).stdout).job;
+    return job.geminiPid ? job : null;
+  });
+
+  // As a cancel from a sandbox does whose signals are blocked.
+  transitionJob(repo, launched.jobId, isActiveJob, { status: "cancelled", pid: null, geminiPid: null });
+
+  await waitFor(() => !processAlive(running.pid) && !processAlive(running.geminiPid), { timeoutMs: 30000 });
+  assert.equal(listJobs(repo).find((job) => job.id === launched.jobId).status, "cancelled");
+});
+
+test("status --wait --timeout-ms 0 answers at once and bad numbers are refused", () => {
+  const repo = makeRepo();
+  const { env } = setupFake();
+  upsertJob(repo, { id: "task-long", status: "running", phase: "running", jobClass: "task", kind: "task", pid: process.pid });
+
+  const started = Date.now();
+  const status = JSON.parse(companion(["status", "task-long", "--wait", "--timeout-ms", "0", "--json"], { cwd: repo, env }).stdout);
+  assert.equal(status.waitTimedOut, true);
+  assert.equal(status.timeoutMs, 0);
+  assert.ok(Date.now() - started < 20000);
+
+  const refused = companion(["status", "task-long", "--wait", "--timeout-ms", "soon"], { cwd: repo, env });
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /--timeout-ms must be a number of milliseconds, not "soon"/);
 });
 
 test("agy stops when its companion is killed without a chance to clean up", { skip: process.platform === "win32" }, async () => {

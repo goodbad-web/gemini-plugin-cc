@@ -564,7 +564,7 @@ export function renderStoredJobResult(job, storedJob) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function renderCancelReport(job) {
+export function renderCancelReport(job, stopError = null) {
   const lines = [
     "# Gemini Cancel",
     "",
@@ -577,6 +577,9 @@ export function renderCancelReport(job) {
   }
   if (job.summary) {
     lines.push(`- Summary: ${job.summary}`);
+  }
+  if (stopError) {
+    lines.push(`- This command could not stop the job's processes (${stopError}). The job's worker stops itself when it sees the cancellation, usually within a few seconds.`);
   }
   lines.push("- Check `/gemini:status` for the updated queue.");
 

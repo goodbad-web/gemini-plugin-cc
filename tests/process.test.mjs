@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import process from "node:process";
 
-import { runCommand, terminateProcessTree } from "../plugins/gemini/scripts/lib/process.mjs";
+import { isSameProcess, processIdentity, runCommand, terminateProcessTree } from "../plugins/gemini/scripts/lib/process.mjs";
 
 test("terminateProcessTree uses taskkill on Windows", () => {
   let captured = null;
@@ -110,4 +110,48 @@ test("terminateProcessTree treats taskkill exit 128 as already stopped whatever 
   assert.equal(outcome.attempted, true);
   assert.equal(outcome.delivered, false);
   assert.equal(outcome.method, "taskkill");
+});
+
+test("terminateProcessTree refuses pids that name process groups or everything", () => {
+  for (const pid of [-1, 0, 1, 1.5, Number.NaN, null, undefined, "4321"]) {
+    for (const platform of ["darwin", "win32"]) {
+      const outcome = terminateProcessTree(pid, {
+        platform,
+        killImpl(...args) {
+          throw new Error(`kill must not run for ${pid}: ${args}`);
+        },
+        runCommandImpl() {
+          throw new Error(`taskkill must not run for ${pid}`);
+        }
+      });
+      assert.deepEqual(outcome, { attempted: false, delivered: false, method: null }, String(pid));
+    }
+  }
+});
+
+test("processIdentity tells a process from another one with the same pid", { skip: process.platform === "win32" }, () => {
+  const identity = processIdentity(process.pid);
+  assert.ok(identity);
+  assert.equal(processIdentity(process.pid), identity);
+  // The time zone of the process that asks makes no difference.
+  const previous = process.env.TZ;
+  process.env.TZ = "Asia/Tokyo";
+  try {
+    assert.equal(processIdentity(process.pid), identity);
+  } finally {
+    if (previous === undefined) {
+      delete process.env.TZ;
+    } else {
+      process.env.TZ = previous;
+    }
+  }
+  assert.equal(isSameProcess(process.pid, identity), true);
+  assert.equal(isSameProcess(process.pid, "Thu Jan  1 00:00:00 1970"), false);
+});
+
+test("a pid counts as the same process when its identity is unknown", () => {
+  assert.equal(isSameProcess(process.pid, null), true);
+  const blocked = { platform: "darwin", runCommandImpl: () => ({ status: 1, stdout: "", stderr: "Operation not permitted", error: null }) };
+  assert.equal(isSameProcess(4321, "Thu Jan  1 00:00:00 1970", blocked), true);
+  assert.equal(processIdentity(4321, { platform: "win32" }), null);
 });

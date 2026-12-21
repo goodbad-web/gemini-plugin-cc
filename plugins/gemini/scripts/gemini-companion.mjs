@@ -26,7 +26,6 @@ import {
   readOutputSchema,
   resolveModelAlias,
   runAgyTurn,
-  terminateAgyProcessTree,
   VALID_EFFORTS,
   VERIFIED_AGY_VERSIONS,
   WRITE_TASK_CONSTRAINTS
@@ -48,30 +47,34 @@ import {
   snapshotRefs,
   snapshotWorkingTree
 } from "./lib/git.mjs";
-import { binaryAvailable, terminateProcessTree } from "./lib/process.mjs";
+import { binaryAvailable, processAlive, processIdentity } from "./lib/process.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
 import {
+  GATE_JOB_CLASS,
   generateJobId,
   getConfig,
   getDefaultModel,
+  isActiveJob,
   listJobs,
   setConfig,
   setDefaultModel,
+  sortJobsNewestFirst,
+  transitionJob,
   upsertJob,
   writeJobFile
 } from "./lib/state.mjs";
 import {
   buildSingleJobSnapshot,
   buildStatusSnapshot,
-  GATE_JOB_CLASS,
-  processAlive,
+  filterJobsForCurrentSession,
+  getCurrentSessionId,
   readStoredJob,
   reconcileStaleJobs,
   resolveCancelableJob,
   resolveOnlyActiveJob,
   resolveResultJob,
   resolveWaitableResultJob,
-  sortJobsNewestFirst
+  stopJobProcesses
 } from "./lib/job-control.mjs";
 import {
   appendLogLine,
@@ -80,8 +83,7 @@ import {
   createJobRecord,
   createProgressReporter,
   nowIso,
-  runTrackedJob,
-  SESSION_ID_ENV
+  runTrackedJob
 } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 import {
@@ -105,7 +107,7 @@ const DEFAULT_WAIT_BUDGET_MS = 9 * 60 * 1000;
 const WAIT_BUDGET_ENV = "GEMINI_COMPANION_WAIT_BUDGET_MS";
 const FOLLOW_POLL_INTERVAL_MS = 250;
 const RESULT_WAIT_POLL_INTERVAL_MS = 1000;
-const FOLLOWER_WATCHDOG_INTERVAL_MS = 1000;
+const JOB_WATCH_INTERVAL_MS = 1000;
 const LOG_LINE_PATTERN = /^\[\d{4}-\d{2}-\d{2}T[^\]]*Z\] (.*)$/;
 
 const USAGE = {
@@ -619,48 +621,31 @@ function renderStatusPayload(report, asJson) {
   return asJson ? report : renderStatusReport(report);
 }
 
-function isActiveJobStatus(status) {
-  return status === "queued" || status === "running";
-}
-
-function getCurrentClaudeSessionId() {
-  return process.env[SESSION_ID_ENV] ?? null;
-}
-
-function filterJobsForCurrentClaudeSession(jobs) {
-  const sessionId = getCurrentClaudeSessionId();
-  if (!sessionId) {
-    return jobs;
-  }
-  return jobs.filter((job) => job.sessionId === sessionId);
-}
-
 function findLatestResumableTaskJob(jobs) {
   return (
     jobs.find(
       (job) =>
         job.jobClass === "task" &&
         job.threadId &&
-        job.status !== "queued" &&
-        job.status !== "running"
+        !isActiveJob(job)
     ) ?? null
   );
 }
 
 async function waitForSingleJobSnapshot(cwd, reference, options = {}) {
-  const timeoutMs = Math.max(0, Number(options.timeoutMs) || DEFAULT_STATUS_WAIT_TIMEOUT_MS);
-  const pollIntervalMs = Math.max(100, Number(options.pollIntervalMs) || DEFAULT_STATUS_POLL_INTERVAL_MS);
+  const timeoutMs = parseMilliseconds("--timeout-ms", options.timeoutMs, DEFAULT_STATUS_WAIT_TIMEOUT_MS);
+  const pollIntervalMs = Math.max(100, parseMilliseconds("--poll-interval-ms", options.pollIntervalMs, DEFAULT_STATUS_POLL_INTERVAL_MS));
   const deadline = Date.now() + timeoutMs;
   let snapshot = buildSingleJobSnapshot(cwd, reference);
 
-  while (isActiveJobStatus(snapshot.job.status) && Date.now() < deadline) {
+  while (isActiveJob(snapshot.job) && Date.now() < deadline) {
     await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())));
     snapshot = buildSingleJobSnapshot(cwd, reference);
   }
 
   return {
     ...snapshot,
-    waitTimedOut: isActiveJobStatus(snapshot.job.status),
+    waitTimedOut: isActiveJob(snapshot.job),
     timeoutMs
   };
 }
@@ -669,8 +654,8 @@ function resolveLatestTrackedTaskSession(cwd, options = {}) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   reconcileStaleJobs(workspaceRoot);
   const jobs = sortJobsNewestFirst(listJobs(workspaceRoot)).filter((job) => job.id !== options.excludeJobId);
-  const visibleJobs = filterJobsForCurrentClaudeSession(jobs);
-  const activeTask = visibleJobs.find((job) => job.jobClass === "task" && isActiveJobStatus(job.status));
+  const visibleJobs = filterJobsForCurrentSession(jobs);
+  const activeTask = visibleJobs.find((job) => job.jobClass === "task" && isActiveJob(job));
   if (activeTask) {
     throw new Error(`Task ${activeTask.id} is still running. Wait for it with /gemini:result ${activeTask.id} --wait before continuing it.`);
   }
@@ -1002,6 +987,7 @@ async function runForegroundCommand(job, runner, options = {}) {
   return execution;
 }
 
+/** Resolves to the worker's pid once it runs, and rejects when it could not be started. */
 function spawnDetachedJobWorker(cwd, jobId) {
   const scriptPath = path.join(ROOT_DIR, "scripts", "gemini-companion.mjs");
   const child = spawn(process.execPath, [scriptPath, "task-worker", "--cwd", cwd, "--job-id", jobId], {
@@ -1012,7 +998,10 @@ function spawnDetachedJobWorker(cwd, jobId) {
     windowsHide: true
   });
   child.unref();
-  return child;
+  return new Promise((resolve, reject) => {
+    child.once("spawn", () => resolve(child.pid));
+    child.once("error", reject);
+  });
 }
 
 /**
@@ -1020,7 +1009,7 @@ function spawnDetachedJobWorker(cwd, jobId) {
  * so the worker always finds it. `extra` lands in the record, such as the pid of a command that
  * follows the job.
  */
-function enqueueDetachedJob(cwd, job, request, extra = {}) {
+async function enqueueDetachedJob(cwd, job, request, extra = {}) {
   const { logFile } = createTrackedProgress(job);
   appendLogLine(logFile, extra.followerPid || extra.followed ? "Started in a detached worker." : "Queued for background execution.");
 
@@ -1036,8 +1025,17 @@ function enqueueDetachedJob(cwd, job, request, extra = {}) {
   };
   writeJobFile(job.workspaceRoot, job.id, queuedRecord);
   upsertJob(job.workspaceRoot, queuedRecord);
-  const child = spawnDetachedJobWorker(cwd, job.id);
-  upsertJob(job.workspaceRoot, { id: job.id, pid: child.pid ?? null });
+  const isQueued = (current) => current.status === "queued";
+  try {
+    const pid = await spawnDetachedJobWorker(cwd, job.id);
+    // A worker that is already running has recorded its pid itself.
+    transitionJob(job.workspaceRoot, job.id, isQueued, { pid, pidIdentity: processIdentity(pid) });
+  } catch (error) {
+    const errorMessage = `Could not start the worker for this Gemini job: ${error instanceof Error ? error.message : String(error)}`;
+    transitionJob(job.workspaceRoot, job.id, isQueued, { status: "failed", phase: "failed", completedAt: nowIso(), errorMessage });
+    appendLogLine(logFile, errorMessage);
+    throw new Error(errorMessage);
+  }
 
   return {
     payload: {
@@ -1051,16 +1049,19 @@ function enqueueDetachedJob(cwd, job, request, extra = {}) {
   };
 }
 
-function resolveWaitBudgetMs(value) {
-  const raw = value ?? process.env[WAIT_BUDGET_ENV];
-  if (raw == null || String(raw).trim() === "") {
-    return DEFAULT_WAIT_BUDGET_MS;
+function parseMilliseconds(option, value, defaultMs) {
+  if (value == null || String(value).trim() === "") {
+    return defaultMs;
   }
-  const parsed = Number(raw);
+  const parsed = Number(value);
   if (!Number.isFinite(parsed) || parsed < 0) {
-    throw new Error(`--wait-budget-ms must be a number of milliseconds, not "${raw}".`);
+    throw new Error(`${option} must be a number of milliseconds, not "${value}".`);
   }
   return parsed;
+}
+
+function resolveWaitBudgetMs(value) {
+  return parseMilliseconds("--wait-budget-ms", value ?? process.env[WAIT_BUDGET_ENV], DEFAULT_WAIT_BUDGET_MS);
 }
 
 /** Copies the worker's progress lines from the job log to stderr, as a foreground run prints them. */
@@ -1121,7 +1122,7 @@ function renderStillRunning(payload) {
 async function runDetachedAndFollow(cwd, job, request, options = {}) {
   const waitBudgetMs = options.waitBudgetMs;
   const extra = request.write ? { followerPid: process.pid } : { followed: true };
-  const { logFile } = enqueueDetachedJob(cwd, job, request, extra);
+  const { logFile } = await enqueueDetachedJob(cwd, job, request, extra);
   const tail = options.json ? () => {} : createLogTail(logFile);
   const deadline = Date.now() + waitBudgetMs;
   let lastReconcile = Date.now();
@@ -1129,7 +1130,7 @@ async function runDetachedAndFollow(cwd, job, request, options = {}) {
   for (;;) {
     tail();
     const stored = readStoredJob(job.workspaceRoot, job.id);
-    if (stored && !isActiveJobStatus(stored.status)) {
+    if (stored && !isActiveJob(stored)) {
       tail();
       return finishFollowedJob(stored, options);
     }
@@ -1150,7 +1151,7 @@ async function runDetachedAndFollow(cwd, job, request, options = {}) {
 
   if (request.write) {
     // Hand the job over: the worker must not stop it when this command exits.
-    upsertJob(job.workspaceRoot, { id: job.id, followerPid: null });
+    transitionJob(job.workspaceRoot, job.id, isActiveJob, { followerPid: null });
   }
   appendLogLine(logFile, `The command that started this job stopped following it after ${waitBudgetMs} ms; the job continues.`);
   const payload = {
@@ -1353,7 +1354,7 @@ async function handleTask(argv) {
       resumeLast,
       jobId: job.id
     });
-    const { payload } = enqueueDetachedJob(cwd, job, request);
+    const { payload } = await enqueueDetachedJob(cwd, job, request);
     outputCommandResult(payload, renderQueuedTaskLaunch(payload), options.json);
     return;
   }
@@ -1374,34 +1375,43 @@ async function handleTask(argv) {
 }
 
 /**
- * Stops a write run whose following command died without handing the job over, for example when
- * the user pressed Esc or Claude Code killed the Bash call: edits must not continue unseen.
+ * Stops this worker's run once nobody wants it any more: when the command that follows a write run
+ * died without handing the job over, for example because the user pressed Esc or Claude Code killed
+ * the Bash call, so edits do not continue unseen, and when the job was cancelled or removed by a
+ * process that could not stop this one.
  */
-function watchFollower(workspaceRoot, jobId, followerPid) {
+function watchJob(workspaceRoot, jobId) {
   const timer = setInterval(() => {
-    if (processAlive(followerPid)) {
+    const job = listJobs(workspaceRoot).find((entry) => entry.id === jobId);
+    if (job && isActiveJob(job)) {
+      const { followerPid } = job;
+      if (!followerPid || processAlive(followerPid)) {
+        return;
+      }
+      const message = "Stopped because the command that started this write run was stopped, so Gemini does not keep editing the repository.";
+      // Checked again under the lock: a follower that exited because the job just finished, or
+      // that has just handed the job over, must not get it cancelled.
+      const stopped = transitionJob(workspaceRoot, jobId, (current) => isActiveJob(current) && current.followerPid === followerPid, {
+        status: "cancelled",
+        phase: "cancelled",
+        pid: null,
+        geminiPid: null,
+        completedAt: nowIso(),
+        errorMessage: message,
+        summary: message
+      });
+      if (!stopped) {
+        return;
+      }
+      appendLogLine(job.logFile, message);
+    } else if (job && job.status !== "cancelled") {
       return;
     }
     clearInterval(timer);
-    const current = listJobs(workspaceRoot).find((job) => job.id === jobId);
-    const stored = readStoredJob(workspaceRoot, jobId) ?? current;
-    // The job file is written before the state when a run ends, so check both: a follower that
-    // exited because the job just finished must not get it cancelled.
-    if (!current || current.followerPid !== followerPid || !isActiveJobStatus(current.status) || !isActiveJobStatus(stored?.status)) {
-      return;
-    }
-    const message = "Stopped because the command that started this write run was stopped, so Gemini does not keep editing the repository.";
-    const completedAt = nowIso();
-    writeJobFile(workspaceRoot, jobId, { ...stored, status: "cancelled", phase: "cancelled", pid: null, geminiPid: null, completedAt, errorMessage: message });
-    upsertJob(workspaceRoot, { id: jobId, status: "cancelled", phase: "cancelled", pid: null, geminiPid: null, completedAt, errorMessage: message, summary: message });
-    appendLogLine(stored.logFile, message);
-    try {
-      terminateAgyProcessTree(Number(stored.geminiPid ?? current.geminiPid ?? Number.NaN), { graceMs: 1000 });
-    } finally {
-      // agy-runner stops an agy that is still starting once this worker is gone.
-      process.exit(130);
-    }
-  }, FOLLOWER_WATCHDOG_INTERVAL_MS);
+    // The run stops Gemini on this signal and exits without recording a result. Before Gemini has
+    // started, the signal just ends this process.
+    process.kill(process.pid, "SIGTERM");
+  }, JOB_WATCH_INTERVAL_MS);
   timer.unref();
   return timer;
 }
@@ -1425,8 +1435,7 @@ async function handleTaskWorker(argv) {
   if (!request || typeof request !== "object") {
     throw new Error(`Stored job ${options["job-id"]} is missing its request payload.`);
   }
-  const watchdog =
-    Number.isInteger(storedJob.followerPid) && storedJob.followerPid > 0 ? watchFollower(workspaceRoot, storedJob.id, storedJob.followerPid) : null;
+  const watch = watchJob(workspaceRoot, storedJob.id);
 
   const { logFile, progress } = createTrackedProgress(
     {
@@ -1450,12 +1459,10 @@ async function handleTaskWorker(argv) {
           ...request,
           onProgress: progress
         }),
-      { logFile }
+      { logFile, queued: true }
     );
   } finally {
-    if (watchdog) {
-      clearInterval(watchdog);
-    }
+    clearInterval(watch);
   }
 }
 
@@ -1495,7 +1502,7 @@ async function waitForResultJob(cwd, reference, waitBudgetMs) {
   const { workspaceRoot, job } = resolveWaitableResultJob(cwd, reference);
   const deadline = Date.now() + waitBudgetMs;
   let current = job;
-  while (isActiveJobStatus(current.status) && Date.now() < deadline) {
+  while (isActiveJob(current) && Date.now() < deadline) {
     await sleep(Math.min(RESULT_WAIT_POLL_INTERVAL_MS, Math.max(0, deadline - Date.now())));
     try {
       // Reconciles stale jobs, so a worker that died is reported as failed instead of waited on.
@@ -1522,7 +1529,7 @@ async function handleResult(argv) {
   if (options.wait) {
     const waitBudgetMs = resolveWaitBudgetMs(options["wait-budget-ms"]);
     const waited = await waitForResultJob(cwd, reference, waitBudgetMs);
-    if (isActiveJobStatus(waited.status)) {
+    if (isActiveJob(waited)) {
       const payload = {
         jobId: waited.id,
         status: waited.status,
@@ -1555,8 +1562,8 @@ function handleTaskResumeCandidate(argv) {
 
   const workspaceRoot = resolveCommandWorkspace(options);
   reconcileStaleJobs(workspaceRoot);
-  const sessionId = getCurrentClaudeSessionId();
-  const jobs = filterJobsForCurrentClaudeSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
+  const sessionId = getCurrentSessionId();
+  const jobs = filterJobsForCurrentSession(sortJobsNewestFirst(listJobs(workspaceRoot)));
   const candidate = findLatestResumableTaskJob(jobs);
 
   const payload = {
@@ -1591,14 +1598,21 @@ async function handleCancel(argv) {
   const cwd = resolveCommandCwd(options);
   const reference = positionals[0] ?? "";
   const { workspaceRoot, job } = resolveCancelableJob(cwd, reference, { env: process.env });
-  const existing = readStoredJob(workspaceRoot, job.id) ?? {};
+  // Recorded first, so that neither a late result nor a worker that has yet to start can win.
+  const completedAt = nowIso();
+  const cancelled = transitionJob(
+    workspaceRoot,
+    job.id,
+    isActiveJob,
+    { status: "cancelled", phase: "cancelled", pid: null, geminiPid: null, completedAt, errorMessage: "Cancelled by user." },
+    { cancelledAt: completedAt }
+  );
+  if (!cancelled) {
+    throw new Error(`Job ${job.id} finished before it could be cancelled. Read its result with /gemini:result ${job.id}.`);
+  }
 
-  // Stop the companion first so it cannot record a late "failed" result, then make sure
-  // the Gemini process group is gone even if the companion never got to forward the signal.
-  terminateProcessTree(job.pid ?? Number.NaN);
-  const geminiPid = Number(existing.geminiPid ?? job.geminiPid ?? Number.NaN);
-  const geminiStop = terminateAgyProcessTree(geminiPid);
-  if (geminiStop.attempted) {
+  const [{ geminiPid, geminiStop, error }] = stopJobProcesses([cancelled.previous]);
+  if (geminiStop.attempted && !geminiStop.error) {
     appendLogLine(
       job.logFile,
       geminiStop.delivered
@@ -1606,43 +1620,22 @@ async function handleCancel(argv) {
         : `Gemini process group ${geminiPid} had already exited.`
     );
   }
+  const stopError = error ? (error instanceof Error ? error.message : String(error)) : null;
+  if (stopError) {
+    appendLogLine(job.logFile, `Could not stop the job's processes: ${stopError}`);
+  }
   appendLogLine(job.logFile, "Cancelled by user.");
-
-  const completedAt = nowIso();
-  const nextJob = {
-    ...job,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    geminiPid: null,
-    completedAt,
-    errorMessage: "Cancelled by user."
-  };
-
-  writeJobFile(workspaceRoot, job.id, {
-    ...existing,
-    ...nextJob,
-    cancelledAt: completedAt
-  });
-  upsertJob(workspaceRoot, {
-    id: job.id,
-    status: "cancelled",
-    phase: "cancelled",
-    pid: null,
-    geminiPid: null,
-    errorMessage: "Cancelled by user.",
-    completedAt
-  });
 
   const payload = {
     jobId: job.id,
     status: "cancelled",
     title: job.title,
     geminiStopAttempted: Boolean(geminiStop.attempted),
-    geminiStopped: Boolean(geminiStop.delivered)
+    geminiStopped: Boolean(geminiStop.delivered),
+    stopError
   };
 
-  outputCommandResult(payload, renderCancelReport(nextJob), options.json);
+  outputCommandResult(payload, renderCancelReport(cancelled.job, stopError), options.json);
 }
 
 async function main() {

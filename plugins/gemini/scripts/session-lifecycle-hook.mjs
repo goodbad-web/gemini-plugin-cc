@@ -3,15 +3,17 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { terminateAgyProcessTree } from "./lib/agy.mjs";
 import { readStdin } from "./lib/fs.mjs";
-import { terminateProcessTree } from "./lib/process.mjs";
-import { loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
+import { stopJobProcesses } from "./lib/job-control.mjs";
+import { isActiveJob, loadState, PLUGIN_DATA_ENV, resolveStateFile, updateState } from "./lib/state.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
 // In hook processes CLAUDE_PLUGIN_DATA belongs to this plugin.
 process.env[PLUGIN_DATA_ENV] ||= process.env.CLAUDE_PLUGIN_DATA ?? "";
+
+// Claude Code stops this hook after 5 seconds.
+const STOP_GRACE_MS = 1500;
 
 async function readHookInput() {
   const raw = (await readStdin()).trim();
@@ -71,27 +73,15 @@ function cleanupSessionJobs(cwd, sessionId) {
   // Only jobs that are still active end with the session. Finished jobs stay, so a session that
   // is resumed later (`claude --resume` keeps its session id) can still read their results and
   // continue their Gemini conversation; the state keeps a bounded number of jobs.
-  const activeJobs = state.jobs.filter(
-    (job) => job.sessionId === sessionId && (job.status === "queued" || job.status === "running")
-  );
+  const activeJobs = state.jobs.filter((job) => job.sessionId === sessionId && isActiveJob(job));
   if (activeJobs.length === 0) {
     return;
   }
 
-  // Stop the processes before dropping the records, so a worker that is still reporting
-  // progress cannot write its record back after it was removed.
-  for (const job of activeJobs) {
-    try {
-      terminateProcessTree(job.pid ?? Number.NaN);
-    } catch {
-      // Ignore teardown failures during session shutdown.
-    }
-    try {
-      terminateAgyProcessTree(Number(job.geminiPid ?? Number.NaN), { graceMs: 1000 });
-    } catch {
-      // Ignore teardown failures during session shutdown.
-    }
-  }
+  // Stop the processes before dropping the records: if this hook is cut off, the records are left
+  // and show what became of the jobs. A worker that could not be stopped ends itself once its
+  // record is gone.
+  stopJobProcesses(activeJobs, { graceMs: STOP_GRACE_MS });
 
   const activeIds = new Set(activeJobs.map((job) => job.id));
   updateState(workspaceRoot, (next) => {

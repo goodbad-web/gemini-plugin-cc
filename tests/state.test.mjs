@@ -8,7 +8,20 @@ import { makeTempDir } from "./helpers.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
-import { loadState, resolveJobFile, resolveJobLogFile, resolveStateDir, resolveStateFile, saveState, upsertJob, writeFileAtomic } from "../plugins/gemini/scripts/lib/state.mjs";
+import {
+  isActiveJob,
+  loadState,
+  readJobFile,
+  resolveJobFile,
+  resolveJobLogFile,
+  resolveStateDir,
+  resolveStateFile,
+  saveState,
+  transitionJob,
+  upsertJob,
+  writeFileAtomic,
+  writeJobFile
+} from "../plugins/gemini/scripts/lib/state.mjs";
 
 const STATE_MODULE = fileURLToPath(new URL("../plugins/gemini/scripts/lib/state.mjs", import.meta.url));
 
@@ -144,6 +157,114 @@ test("concurrent state updates from several processes do not drop each other's j
   const ids = loadState(workspace).jobs.map((job) => job.id);
   assert.equal(new Set(ids).size, writers * jobsPerWriter);
   assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "state.lock")), false);
+});
+
+test("waiters that find the same abandoned lock do not break each other's", async () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const deadPid = spawnSync(process.execPath, ["-e", ""]).pid;
+  const writers = 8;
+  const rounds = 5;
+  // Every round leaves the lock behind as a writer that was killed would.
+  const script = `
+    import fs from "node:fs";
+    import path from "node:path";
+    const { upsertJob } = await import(${JSON.stringify(STATE_MODULE)});
+    const [workspace, stateDir, deadPid, writer] = process.argv.slice(1);
+    for (let index = 0; index < ${rounds}; index += 1) {
+      upsertJob(workspace, { id: "job-" + writer + "-" + index, status: "running" });
+      try {
+        fs.mkdirSync(path.join(stateDir, "state.lock"));
+        fs.writeFileSync(path.join(stateDir, "state.lock", "owner"), deadPid);
+      } catch {}
+    }
+  `;
+  const env = { ...process.env };
+  delete env.GEMINI_COMPANION_PLUGIN_DATA;
+  await Promise.all(
+    Array.from({ length: writers }, (_, writer) =>
+      new Promise((resolve, reject) => {
+        const args = ["--input-type=module", "-e", script, workspace, stateDir, String(deadPid), String(writer)];
+        const child = spawn(process.execPath, args, { env, stdio: "ignore" });
+        child.once("error", reject);
+        child.once("exit", (code) => (code === 0 ? resolve() : reject(new Error(`writer exited with ${code}`))));
+      })
+    )
+  );
+
+  assert.equal(new Set(loadState(workspace).jobs.map((job) => job.id)).size, writers * rounds);
+  assert.equal(fs.existsSync(path.join(stateDir, "state.lock.break")), false);
+});
+
+test("a lock is left alone while another process is breaking it", () => {
+  const workspace = makeTempDir();
+  const stateDir = resolveStateDir(workspace);
+  const lockDir = path.join(stateDir, "state.lock");
+  const breakerDir = path.join(stateDir, "state.lock.break");
+  fs.mkdirSync(lockDir, { recursive: true });
+  fs.writeFileSync(path.join(lockDir, "owner"), String(spawnSync(process.execPath, ["-e", ""]).pid));
+  fs.mkdirSync(breakerDir);
+  // Stands in for the other process, which finishes after a while.
+  const other = spawn(process.execPath, ["-e", `setTimeout(() => require("node:fs").rmdirSync(${JSON.stringify(breakerDir)}), 700)`], { stdio: "ignore" });
+
+  const started = Date.now();
+  upsertJob(workspace, { id: "job-1", status: "running" });
+
+  assert.ok(Date.now() - started >= 300, `took ${Date.now() - started} ms`);
+  assert.deepEqual(loadState(workspace).jobs.map((job) => job.id), ["job-1"]);
+  other.kill();
+});
+
+test("active jobs are never pruned, and the review gate's jobs do not push the user's out", () => {
+  const workspace = makeTempDir();
+  const at = (minute) => new Date(Date.UTC(2026, 0, 1, 0, minute, 0)).toISOString();
+  const jobs = [
+    { id: "task-running", status: "running", jobClass: "task", updatedAt: at(0) },
+    { id: "task-queued", status: "queued", jobClass: "task", updatedAt: at(0) },
+    ...Array.from({ length: 5 }, (_, index) => ({ id: `task-${index}`, status: "completed", jobClass: "task", updatedAt: at(1) })),
+    ...Array.from({ length: 60 }, (_, index) => ({ id: `gate-${index}`, status: "completed", jobClass: "gate", updatedAt: at(2 + index) }))
+  ];
+
+  const kept = saveState(workspace, { jobs }).jobs.map((job) => job.id);
+
+  assert.deepEqual(kept.filter((id) => id.startsWith("task-")).sort(), ["task-0", "task-1", "task-2", "task-3", "task-4", "task-queued", "task-running"]);
+  assert.deepEqual(kept.filter((id) => id.startsWith("gate-")), Array.from({ length: 10 }, (_, index) => `gate-${59 - index}`));
+});
+
+test("a job's request stays in its own file", () => {
+  const workspace = makeTempDir();
+  const job = { id: "task-1", status: "queued", request: { prompt: "a long prompt" } };
+  writeJobFile(workspace, job.id, job);
+  upsertJob(workspace, job);
+
+  assert.doesNotMatch(fs.readFileSync(resolveStateFile(workspace), "utf8"), /a long prompt/);
+  assert.equal(readJobFile(resolveJobFile(workspace, job.id)).request.prompt, "a long prompt");
+});
+
+test("transitionJob changes the record and the job's file together, and only when the condition holds", () => {
+  const workspace = makeTempDir();
+  const job = { id: "task-1", status: "running", pid: 4321, request: { prompt: "x" } };
+  writeJobFile(workspace, job.id, job);
+  upsertJob(workspace, job);
+
+  const cancelled = transitionJob(workspace, job.id, isActiveJob, { status: "cancelled", pid: null }, { cancelledAt: "now" });
+  assert.equal(cancelled.previous.pid, 4321);
+  assert.equal(cancelled.job.status, "cancelled");
+  // The late result of the run loses.
+  assert.equal(transitionJob(workspace, job.id, isActiveJob, { status: "completed" }, { result: "late" }), null);
+
+  const [record] = loadState(workspace).jobs;
+  assert.equal(record.status, "cancelled");
+  assert.equal(record.cancelledAt, undefined);
+  const stored = readJobFile(resolveJobFile(workspace, job.id));
+  assert.equal(stored.status, "cancelled");
+  assert.equal(stored.cancelledAt, "now");
+  assert.equal(stored.result, undefined);
+  assert.deepEqual(stored.request, { prompt: "x" });
+
+  // A removed job stays removed.
+  assert.equal(transitionJob(workspace, "task-gone", () => true, { status: "failed" }), null);
+  assert.equal(fs.existsSync(resolveJobFile(workspace, "task-gone")), false);
 });
 
 test("writeFileAtomic replaces the file and leaves no temporary files", () => {

@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import process from "node:process";
 
-import { readJobFile, resolveJobFile, resolveJobLogFile, upsertJob, writeJobFile } from "./state.mjs";
+import { processIdentity } from "./process.mjs";
+import { isActiveJob, resolveJobLogFile, transitionJob, upsertJob, writeJobFile } from "./state.mjs";
 
 export const SESSION_ID_ENV = "GEMINI_COMPANION_SESSION_ID";
 
@@ -74,7 +75,8 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
 
   return (event) => {
     const normalized = normalizeProgressEvent(event);
-    const patch = { id: jobId };
+    /** @type {Record<string, unknown>} */
+    const patch = {};
     let changed = false;
 
     if (normalized.phase && normalized.phase !== lastPhase) {
@@ -92,25 +94,13 @@ export function createJobProgressUpdater(workspaceRoot, jobId) {
     if (normalized.childPid && normalized.childPid !== lastChildPid) {
       lastChildPid = normalized.childPid;
       patch.geminiPid = normalized.childPid;
+      patch.geminiPidIdentity = processIdentity(normalized.childPid);
       changed = true;
     }
 
-    if (!changed) {
-      return;
+    if (changed) {
+      transitionJob(workspaceRoot, jobId, isActiveJob, patch);
     }
-
-    upsertJob(workspaceRoot, patch);
-
-    const jobFile = resolveJobFile(workspaceRoot, jobId);
-    if (!fs.existsSync(jobFile)) {
-      return;
-    }
-
-    const storedJob = readJobFile(jobFile);
-    writeJobFile(workspaceRoot, jobId, {
-      ...storedJob,
-      ...patch
-    });
   };
 }
 
@@ -131,88 +121,61 @@ export function createProgressReporter({ stderr = false, logFile = null, onEvent
   };
 }
 
-function readStoredJobOrNull(workspaceRoot, jobId) {
-  const jobFile = resolveJobFile(workspaceRoot, jobId);
-  if (!fs.existsSync(jobFile)) {
-    return null;
-  }
-  return readJobFile(jobFile);
-}
-
+/**
+ * Runs a job and records its progress and result. With `queued`, the job was recorded by the
+ * command that started this worker, and it only runs if nothing ended it in the meantime.
+ * @returns {Promise<any>} what the runner returned, or null when the job was ended before it started
+ */
 export async function runTrackedJob(job, runner, options = {}) {
-  const runningRecord = {
-    ...job,
+  const logFile = options.logFile ?? job.logFile ?? null;
+  const running = {
     status: "running",
     startedAt: nowIso(),
     phase: "starting",
     pid: process.pid,
-    logFile: options.logFile ?? job.logFile ?? null
+    pidIdentity: processIdentity(process.pid),
+    logFile
   };
-  writeJobFile(job.workspaceRoot, job.id, runningRecord);
-  upsertJob(job.workspaceRoot, runningRecord);
+  if (options.queued) {
+    if (!transitionJob(job.workspaceRoot, job.id, (current) => current.status === "queued", running)) {
+      return null;
+    }
+  } else {
+    writeJobFile(job.workspaceRoot, job.id, { ...job, ...running });
+    upsertJob(job.workspaceRoot, { ...job, ...running });
+  }
+
+  // A cancelled job stays cancelled, and one whose session ended stays removed. Any other record,
+  // even a wrong "failed", gives way to the result of the run itself.
+  const finish = (patch, filePatch) =>
+    transitionJob(
+      job.workspaceRoot,
+      job.id,
+      (current) => current.status !== "cancelled",
+      { ...patch, pid: null, geminiPid: null, completedAt: nowIso() },
+      filePatch
+    );
 
   try {
     const execution = await runner();
-    // A cancel that landed while Gemini was shutting down already recorded the final state.
-    if (readStoredJobOrNull(job.workspaceRoot, job.id)?.status === "cancelled") {
-      return execution;
+    const completed = execution.exitStatus === 0;
+    const finished = finish(
+      {
+        status: completed ? "completed" : "failed",
+        phase: completed ? "done" : "failed",
+        threadId: execution.threadId ?? null,
+        sandboxed: execution.sandboxed ?? null,
+        summary: execution.summary,
+        errorMessage: completed ? null : execution.errorMessage ?? null
+      },
+      { result: execution.payload, rendered: execution.rendered }
+    );
+    if (finished) {
+      appendLogBlock(logFile, "Final output", execution.rendered);
     }
-    const completionStatus = execution.exitStatus === 0 ? "completed" : "failed";
-    const errorMessage = completionStatus === "failed" ? execution.errorMessage ?? null : null;
-    const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...runningRecord,
-      status: completionStatus,
-      errorMessage,
-      threadId: execution.threadId ?? null,
-      sandboxed: execution.sandboxed ?? null,
-      pid: null,
-      geminiPid: null,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      completedAt,
-      result: execution.payload,
-      rendered: execution.rendered
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: completionStatus,
-      threadId: execution.threadId ?? null,
-      sandboxed: execution.sandboxed ?? null,
-      summary: execution.summary,
-      errorMessage,
-      phase: completionStatus === "completed" ? "done" : "failed",
-      pid: null,
-      geminiPid: null,
-      completedAt
-    });
-    appendLogBlock(options.logFile ?? job.logFile ?? null, "Final output", execution.rendered);
     return execution;
   } catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error);
-    const existing = readStoredJobOrNull(job.workspaceRoot, job.id) ?? runningRecord;
-    if (existing.status === "cancelled") {
-      throw error;
-    }
-    const completedAt = nowIso();
-    writeJobFile(job.workspaceRoot, job.id, {
-      ...existing,
-      status: "failed",
-      phase: "failed",
-      errorMessage,
-      pid: null,
-      geminiPid: null,
-      completedAt,
-      logFile: options.logFile ?? job.logFile ?? existing.logFile ?? null
-    });
-    upsertJob(job.workspaceRoot, {
-      id: job.id,
-      status: "failed",
-      phase: "failed",
-      pid: null,
-      geminiPid: null,
-      errorMessage,
-      completedAt
-    });
+    finish({ status: "failed", phase: "failed", errorMessage: error instanceof Error ? error.message : String(error) });
     throw error;
   }
 }

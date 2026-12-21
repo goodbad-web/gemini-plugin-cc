@@ -763,12 +763,12 @@ export function finalizeStreamState(state, onProgress = null) {
   };
 }
 
-function firstLineMatching(text, pattern) {
+function firstLineMatching(text, pattern, except = null) {
   return (
     String(text ?? "")
       .split(/\r?\n/)
       .map((line) => line.trim())
-      .find((line) => pattern.test(line)) ?? null
+      .find((line) => pattern.test(line) && !except?.test(line)) ?? null
   );
 }
 
@@ -981,32 +981,39 @@ async function stopRunGroup(child, graceMs) {
 }
 
 /**
- * Stops an agy process group led by the plugin's runner, escalating to SIGKILL after a
- * grace period so a run that ignores SIGTERM cannot keep working unsupervised. It blocks, for
- * commands and hooks that stop another process's run.
+ * Stops agy process groups led by the plugin's runner, escalating to SIGKILL after a grace period
+ * so a run that ignores SIGTERM cannot keep working unsupervised. All groups are signalled before
+ * the wait, which they share. It blocks, for commands and hooks that stop another process's run.
+ * @returns {{ attempted: boolean, delivered: boolean, escalated: boolean, method?: string | null, error?: any }[]}
  */
-export function terminateAgyProcessTree(pid, options = {}) {
-  if (!Number.isFinite(pid)) {
-    return { attempted: false, delivered: false, escalated: false };
-  }
-  const outcome = terminateProcessTree(pid, options);
-  const platform = options.platform ?? process.platform;
-  if (platform === "win32" || !outcome.delivered || outcome.method !== "process-group") {
-    return { ...outcome, escalated: false };
-  }
-  const deadline = Date.now() + (options.graceMs ?? TERMINATE_GRACE_MS);
-  while (Date.now() < deadline) {
-    if (!processGroupAlive(pid)) {
-      return { ...outcome, escalated: false };
+export function terminateAgyProcessTrees(pids, options = {}) {
+  const outcomes = pids.map((pid) => {
+    try {
+      return { ...terminateProcessTree(pid, options), escalated: false };
+    } catch (error) {
+      return { attempted: true, delivered: false, escalated: false, error };
     }
+  });
+  if ((options.platform ?? process.platform) === "win32") {
+    return outcomes;
+  }
+  const isRunning = (index) => outcomes[index].delivered && outcomes[index].method === "process-group" && processGroupAlive(pids[index]);
+  const deadline = Date.now() + (options.graceMs ?? TERMINATE_GRACE_MS);
+  while (Date.now() < deadline && pids.some((_, index) => isRunning(index))) {
     sleepSync(50);
   }
-  try {
-    process.kill(-pid, "SIGKILL");
-    return { ...outcome, escalated: true };
-  } catch {
-    return { ...outcome, escalated: false };
-  }
+  pids.forEach((pid, index) => {
+    if (!isRunning(index)) {
+      return;
+    }
+    try {
+      process.kill(-pid, "SIGKILL");
+      outcomes[index].escalated = true;
+    } catch {
+      // It ended in the meantime.
+    }
+  });
+  return outcomes;
 }
 
 const FORWARDED_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];

@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import process from "node:process";
 
 export function runCommand(command, args = [], options = {}) {
@@ -62,8 +63,75 @@ function looksLikeMissingProcessMessage(text) {
 /** Tells agy-runner.mjs which process started it. */
 export const LAUNCHER_PID_ENV = "GEMINI_COMPANION_LAUNCHER_PID";
 
+const PROCESS_LOOKUP_TIMEOUT_MS = 2000;
+
+/** Pids come from files: 0 and negative ones name process groups, and -1 every process of the user. */
+function isStoppablePid(pid) {
+  return Number.isInteger(pid) && pid > 1;
+}
+
+export function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+/**
+ * Returns a text that identifies the process behind a pid by its start time, or null when it
+ * cannot be read: on Windows, for a process that is gone, or in a sandbox that blocks `ps`. The
+ * system reuses pids, so a recorded pid alone may name someone else's process later.
+ * @returns {string | null}
+ */
+export function processIdentity(pid, options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (!isStoppablePid(pid) || platform === "win32") {
+    return null;
+  }
+  if (platform === "linux") {
+    try {
+      // The second field is the command name in parentheses, which may contain spaces.
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const startTicks = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+      return startTicks ? `${fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}:${startTicks}` : null;
+    } catch {
+      return null;
+    }
+  }
+  const result = (options.runCommandImpl ?? runCommand)("ps", ["-o", "lstart=", "-p", String(pid)], {
+    // The same text whatever the time zone and language of the process that asks.
+    env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+    timeout: PROCESS_LOOKUP_TIMEOUT_MS
+  });
+  return (!result.error && result.status === 0 && result.stdout.trim()) || null;
+}
+
+const verifiedProcesses = new Set();
+
+/**
+ * False when `identity` was recorded for a process that no longer has this pid. Without a recorded
+ * identity, or when the current one cannot be read, the pid counts as the same process.
+ */
+export function isSameProcess(pid, identity, options = {}) {
+  if (!identity) {
+    return true;
+  }
+  const key = `${pid} ${identity}`;
+  if (verifiedProcesses.has(key)) {
+    return true;
+  }
+  const current = processIdentity(pid, options);
+  if (current === identity) {
+    // Polling loops ask again and again; a verified process keeps its pid until it ends.
+    verifiedProcesses.add(key);
+  }
+  return current === null || current === identity;
+}
+
 export function terminateProcessTree(pid, options = {}) {
-  if (!Number.isFinite(pid)) {
+  if (!isStoppablePid(pid)) {
     return { attempted: false, delivered: false, method: null };
   }
 

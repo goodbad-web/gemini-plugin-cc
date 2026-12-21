@@ -9,8 +9,8 @@ import { getAgyAvailability } from "./lib/agy.mjs";
 import { readStdin } from "./lib/fs.mjs";
 import { collectReviewContext } from "./lib/git.mjs";
 import { loadPromptTemplate, interpolateTemplate } from "./lib/prompts.mjs";
-import { getConfig, listJobs, PLUGIN_DATA_ENV, updateStateFile } from "./lib/state.mjs";
-import { reconcileStaleJobs, sortJobsNewestFirst } from "./lib/job-control.mjs";
+import { getConfig, isActiveJob, listJobs, PLUGIN_DATA_ENV, sortJobsNewestFirst, updateStateFile } from "./lib/state.mjs";
+import { filterJobsForSession, getCurrentSessionId, reconcileStaleJobs } from "./lib/job-control.mjs";
 import { SESSION_ID_ENV } from "./lib/tracked-jobs.mjs";
 import { resolveWorkspaceRoot } from "./lib/workspace.mjs";
 
@@ -47,14 +47,6 @@ function logNote(message) {
     return;
   }
   process.stderr.write(`${message}\n`);
-}
-
-function filterJobsForCurrentSession(jobs, input = {}) {
-  const sessionId = input.session_id || process.env[SESSION_ID_ENV] || null;
-  if (!sessionId) {
-    return jobs;
-  }
-  return jobs.filter((job) => job.sessionId === sessionId);
 }
 
 // Read-only Gemini runs cannot call git, so the hook hands Gemini the working tree itself.
@@ -225,8 +217,8 @@ async function main() {
   const config = getConfig(workspaceRoot);
 
   reconcileStaleJobs(workspaceRoot);
-  const jobs = sortJobsNewestFirst(filterJobsForCurrentSession(listJobs(workspaceRoot), input));
-  const runningJob = jobs.find((job) => job.status === "queued" || job.status === "running");
+  const jobs = sortJobsNewestFirst(filterJobsForSession(listJobs(workspaceRoot), input.session_id || getCurrentSessionId()));
+  const runningJob = jobs.find(isActiveJob);
   const runningTaskNote = runningJob
     ? `Gemini task ${runningJob.id} is still running. Check /gemini:status and use /gemini:cancel ${runningJob.id} if you want to stop it before ending the session.`
     : null;

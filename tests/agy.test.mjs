@@ -27,7 +27,7 @@ import {
   resolveModelAlias,
   runAgyTurn,
   sandboxedWriteSettings,
-  terminateAgyProcessTree
+  terminateAgyProcessTrees
 } from "../plugins/gemini/scripts/lib/agy.mjs";
 import { buildEnv, FAKE_MODELS, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
@@ -553,7 +553,7 @@ test("getAgyAuthStatus verifies the sign-in with one read-only prompt", async ()
   assert.equal(readFakeAgyState(binDir).invocations.length, 1);
 });
 
-test("terminateAgyProcessTree escalates to SIGKILL when the group ignores SIGTERM", { skip: process.platform === "win32" }, async () => {
+test("terminateAgyProcessTrees escalates to SIGKILL when the group ignores SIGTERM", { skip: process.platform === "win32" }, async () => {
   const child = spawn(
     process.execPath,
     ["-e", "process.on('SIGTERM', () => {}); process.stdout.write('ready\\n'); setInterval(() => {}, 1000);"],
@@ -562,7 +562,7 @@ test("terminateAgyProcessTree escalates to SIGKILL when the group ignores SIGTER
   // Wait until the handler is installed; a fixed sleep races under parallel test load.
   await new Promise((resolve) => child.stdout.once("data", resolve));
   const exited = new Promise((resolve) => child.once("exit", (code, signal) => resolve(signal)));
-  const outcome = terminateAgyProcessTree(child.pid, { graceMs: 300 });
+  const [outcome] = terminateAgyProcessTrees([child.pid], { graceMs: 300 });
   assert.equal(outcome.delivered, true);
   assert.equal(outcome.escalated, true);
   assert.equal(await exited, "SIGKILL");

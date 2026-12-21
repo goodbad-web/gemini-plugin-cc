@@ -11,7 +11,7 @@ Raw slash-command arguments:
 Run, passing `timeout: 600000` on the `Bash` call, because `--wait` follows a running job for up to 9 minutes and the default Bash timeout is 2 minutes:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" result "$ARGUMENTS"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" result '$ARGUMENTS'
 ```
 
 Present the full command output to the user. Do not summarize or condense it. Preserve all details including:

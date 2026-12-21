@@ -11,7 +11,7 @@ Raw slash-command arguments:
 Run, passing `timeout: 600000` on the `Bash` call, because `--wait` waits for a job for up to 4 minutes and the default Bash timeout is 2 minutes:
 
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" status "$ARGUMENTS"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" status '$ARGUMENTS'
 ```
 
 Decide how to present it by what the output is, not by the flags: `--wait` without a job ID shows the overview when no job is running.

@@ -36,9 +36,9 @@ When to add blocks:
 - Write-capable tasks: add `action_safety` so Gemini stays narrow, avoids unrelated refactors, and leaves changes uncommitted.
 
 Effort and model choice:
-- Effort is a runtime flag, not prompt text: `--effort low|medium|high|xhigh|max`. Pass it only when the user asked for it. Each model supports only some efforts; Gemini 3.8 Flash accepts `low`, `medium`, and `high`.
+- Effort is a runtime flag, not prompt text: `--effort low|medium|high|xhigh|max`. Pass it only when the user asked for it. Each model supports only some efforts; the companion lowers one the model does not offer to the nearest it does and says so in the output.
 - For a hard problem without an effort request, add "Think very hard before answering." to the task text.
-- `--model flash` and `--model pro` pick the first matching model in `agy models`. Leave the model unset otherwise; agy then uses its own default model.
+- `pro`, `flash`, `neon`, `helium`, `hydrogen`, `carbon`, and `argon` are shortcuts for a model in `agy models`; the `gemini-runtime` skill says which. Leave the model unset unless the user named one; the companion then uses the user's saved default, or agy's own.
 
 How to choose prompt shape:
 - Use the built-in `review` or `adversarial-review` commands when the job is reviewing local git changes. Those prompts already carry the review contract and the diff.

@@ -44,5 +44,5 @@ Operating rules:
 - Leave the model unset unless the user explicitly asks for one: the plugin then uses the default saved with `/gemini:setup --default-model`, or agy's own. The plugin resolves `pro` to Gemini 4 Neon (or the newest Pro model) and `flash` to Gemini Helium (then Gemini 4 Hydrogen, or the newest Flash model) from `agy models`, and `neon`, `helium`, `hydrogen`, `carbon`, and `argon` to that model; any other value is passed to agy unchanged.
 - Leave `--effort` unset unless the user explicitly asks for a specific reasoning effort.
 - Leave `--resume` and `--fresh` in the forwarded request. The subagent handles that routing when it builds the `task` command.
-- If the helper reports that Gemini is missing or not signed in, stop and tell the user to run `/gemini:setup`.
+- If the output says that agy is missing or not signed in, or the subagent returns nothing because Gemini could not be started, stop and tell the user to run `/gemini:setup`.
 - If the user did not supply a request, ask what Gemini should investigate or fix.

@@ -32,10 +32,10 @@ test("review command runs in the background by default without asking, while sta
   assert.match(source, /return Gemini's output verbatim to the user/i);
   assert.match(source, /```bash/);
   assert.match(source, /```typescript/);
-  assert.match(source, /review "\$ARGUMENTS"/);
+  assert.match(source, /review '\$ARGUMENTS'/);
   assert.match(source, /\[--scope auto\|working-tree\|branch\] \[--model <agy-model\|pro\|flash\|neon\|helium\|hydrogen>\] \[--effort <low\|medium\|high\|xhigh\|max>\]'/);
   assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" review "\$ARGUMENTS"`/);
+  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" review '\$ARGUMENTS'`/);
   assert.match(source, /description:\s*"Gemini review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.doesNotMatch(source, /BashOutput/);
@@ -61,10 +61,10 @@ test("adversarial review command runs in the background by default without askin
   assert.match(source, /review-only/i);
   assert.match(source, /Gemini runs read-only/i);
   assert.match(source, /return Gemini's output verbatim to the user/i);
-  assert.match(source, /adversarial-review "\$ARGUMENTS"/);
+  assert.match(source, /adversarial-review '\$ARGUMENTS'/);
   assert.match(source, /\[--model <agy-model\|pro\|flash\|neon\|helium\|hydrogen>\] \[--effort <low\|medium\|high\|xhigh\|max>\] \[focus \.\.\.\]/);
   assert.match(source, /run_in_background:\s*true/);
-  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" adversarial-review "\$ARGUMENTS"`/);
+  assert.match(source, /command:\s*`node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/gemini-companion\.mjs" adversarial-review '\$ARGUMENTS'`/);
   assert.match(source, /description:\s*"Gemini adversarial review"/);
   assert.match(source, /Do not read the background command's output or wait for completion in this turn/);
   assert.doesNotMatch(source, /BashOutput/);
@@ -75,6 +75,16 @@ test("adversarial review command runs in the background by default without askin
   assert.match(source, /supports working-tree review, branch review, and `--base <ref>`/i);
   assert.match(source, /does not support `--scope staged` or `--scope unstaged`/i);
   assert.match(source, /can still take extra focus text after the flags/i);
+});
+
+test("no command puts the user's arguments where the shell would expand them", () => {
+  for (const file of fs.readdirSync(path.join(PLUGIN_ROOT, "commands"))) {
+    // In double quotes, backticks and $(...) in a review focus would run as commands.
+    assert.doesNotMatch(read(path.join("commands", file)), /"[^"\n]*\$ARGUMENTS[^"\n]*"/, file);
+  }
+  for (const name of ["review", "adversarial-review"]) {
+    assert.match(read(`commands/${name}.md`), /If they contain a single quote themselves, .* write it as `'\\''`/);
+  }
 });
 
 test("the plugin exposes the Gemini commands and no transfer command", () => {
@@ -166,13 +176,13 @@ test("result and cancel commands are deterministic runtime entrypoints", () => {
   const resultHandling = read("skills/gemini-result-handling/SKILL.md");
 
   assert.match(result, /disable-model-invocation:\s*true/);
-  assert.match(result, /gemini-companion\.mjs" result "\$ARGUMENTS"/);
+  assert.match(result, /gemini-companion\.mjs" result '\$ARGUMENTS'/);
   // `--wait` can follow a job for 9 minutes, so the command runs through Bash with a long timeout.
   assert.match(result, /argument-hint: '\[job-id\] \[--wait\]'/);
   assert.match(result, /passing `timeout: 600000` on the `Bash` call/);
   assert.match(cancel, /disable-model-invocation:\s*true/);
-  assert.match(cancel, /gemini-companion\.mjs" cancel "\$ARGUMENTS"/);
-  assert.match(status, /gemini-companion\.mjs" status "\$ARGUMENTS"/);
+  assert.match(cancel, /gemini-companion\.mjs" cancel '\$ARGUMENTS'/);
+  assert.match(status, /gemini-companion\.mjs" status '\$ARGUMENTS'/);
   assert.match(resultHandling, /do not turn a failed or incomplete Gemini run into a Claude-side implementation attempt/i);
   assert.match(resultHandling, /if Gemini was never successfully invoked, do not generate a substitute answer at all/i);
 });

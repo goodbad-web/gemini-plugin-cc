@@ -23,6 +23,7 @@ Execution mode rules:
 
 Argument handling:
 - Preserve the user's arguments exactly.
+- The raw arguments stand inside single quotes in the command, so the shell leaves backticks, `$`, and double quotes in them alone. If they contain a single quote themselves, as in "don't", write it as `'\''`. Never put the arguments in double quotes.
 - Do not strip `--wait` or `--background` yourself.
 - Do not add extra review instructions or rewrite the user's intent.
 - The companion script parses `--wait` and `--background`, but Claude Code's `Bash(..., run_in_background: true)` is what actually detaches the run.
@@ -33,7 +34,7 @@ Argument handling:
 Foreground flow:
 - Run, passing `timeout: 600000` on the `Bash` call, because reviews often take several minutes and the default Bash timeout is 2 minutes:
 ```bash
-node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review "$ARGUMENTS"
+node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review '$ARGUMENTS'
 ```
 - Return the command stdout verbatim, exactly as-is.
 - Do not paraphrase, summarize, or add commentary before or after it.
@@ -43,7 +44,7 @@ Background flow:
 - Launch the review with `Bash` in the background:
 ```typescript
 Bash({
-  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review "$ARGUMENTS"`,
+  command: `node "${CLAUDE_PLUGIN_ROOT}/scripts/gemini-companion.mjs" review '$ARGUMENTS'`,
   description: "Gemini review",
   run_in_background: true,
   timeout: 600000

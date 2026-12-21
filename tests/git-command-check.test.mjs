@@ -100,6 +100,69 @@ test("the commit check reads words as the shell does", () => {
   }
 });
 
+test("the commit check reads command substitutions as parts of a word", () => {
+  for (const [command, expected] of [
+    ["git -C $(pwd) push", "git push"],
+    ["git -C `pwd` push origin main", "git push"],
+    ["git -C $(git rev-parse --show-toplevel) commit -am wip", "git commit"],
+    ["git -c user.name=$(whoami) commit -m x", "git commit"],
+    ['git -C "$(pwd)" push', "git push"],
+    ["$(brew --prefix)/bin/git push", "git push"],
+    ["git -C $(dirname $(pwd)) push", "git push"],
+    // Quotes inside `"$(...)"` do not end the outer ones.
+    ['out="$(git -C "my dir" push 2>&1)"', "git push"],
+    ['out="$(git -c "user.name=A B" commit -m x)"', "git commit"],
+    ['out="`git -C \\"my dir\\" push`"', "git push"],
+    ["sh -c 'git -C \"$(pwd)\" push'", "git push"],
+    // The commands inside, and those after it.
+    ["echo $(cd sub && git push) done", "git push"],
+    ["echo `git push`", "git push"],
+    ["echo $(date) && git push", "git push"],
+    ["(cd $(pwd); ls) && git push", "git push"],
+    ["tar c . > >(git push)", "git push"],
+    ["echo $((1 + 2)); git push", "git push"],
+    // A substitution without output leaves the rest of the command as it is.
+    ["git push$(true)", "git push"],
+    ["g$(true)it push", "git push"],
+    ["git $(true) push", "git push"],
+    ["echo push | xargs git $(true)", "xargs git"],
+    ["echo push | xargs $(true) git", "xargs git"],
+    // Never closed.
+    ["echo $(git push", "git push"],
+    ["echo `git push", "git push"]
+  ]) {
+    assert.equal(findGuardedGitCommand(command), expected, command);
+  }
+  for (const command of ["git -C $(pwd) status", 'echo "$(git log -1)" push', "git diff <(git show a) <(git show b)", "git add $(git ls-files -m)"]) {
+    assert.equal(findGuardedGitCommand(command), null, command);
+  }
+});
+
+test("the commit check tells git from an argument and an alias from a file name", () => {
+  for (const [command, expected] of [
+    ["echo push | xargs -n 1 git", "xargs git"],
+    ["echo push | xargs -I {} -P4 /usr/bin/git --no-pager", "xargs git"],
+    ["echo push | xargs env GIT_TRACE=1 git", "xargs git"],
+    ["git --config-env=alias.c=NAME c", "git config alias.*"],
+    ["git --config-env alias.c=NAME c", "git config alias.*"],
+    ["git config set alias.c commit", "git config alias.*"],
+    ["git $'\\U00000070ush'", "git push"],
+    ["git $'\\u0070ush'", "git push"]
+  ]) {
+    assert.equal(findGuardedGitCommand(command), expected, command);
+  }
+  for (const command of [
+    "find . -name '*.md' | xargs grep -n git",
+    "git ls-files | xargs grep -l git",
+    "ls | xargs which git",
+    "git add alias.ts",
+    "git log -- alias.mjs",
+    "git -C alias.d status"
+  ]) {
+    assert.equal(findGuardedGitCommand(command), null, command);
+  }
+});
+
 test("the commit check ignores the case of the command where the file system does", () => {
   for (const platform of ["darwin", "win32"]) {
     assert.equal(findGuardedGitCommand("GIT push", platform), "git push", platform);
@@ -115,6 +178,10 @@ test("splitShellCommands keeps redirections apart from the words", () => {
     { words: ["e"], redirected: [] },
     { words: ["f"], redirected: ["all"] }
   ]);
+  assert.deepEqual(
+    splitShellCommands('a "x$(b "c d")y" e').map(({ words }) => words),
+    [["b", "c d"], ["a", "x\ufffdy", "e"]]
+  );
   // Unterminated quotes end with the text.
   assert.deepEqual(splitShellCommands("a 'b"), [{ words: ["a", "b"], redirected: [] }]);
 });

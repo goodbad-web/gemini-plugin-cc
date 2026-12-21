@@ -28,17 +28,23 @@ const GUARDED_GIT_ACTIONS = Object.freeze({
   svn: new Set(["dcommit", "commit-diff", "set-tree", "branch", "tag"]),
   p4: new Set(["submit"])
 });
-// A word that defines a git alias, as in `-c alias.c=commit` or `git config alias.c commit`: the
+// A setting that defines a git alias, as in `-c alias.c=commit` or `git config alias.c commit`: the
 // alias could then run any of the subcommands above.
-const GIT_ALIAS_DEFINITION = /(?:^|=)alias\./i;
+const GIT_ALIAS_SETTING = /^alias\./i;
+const GIT_ALIAS_DEFINED = "git config alias.*";
 // The same through the environment, which may be set in an earlier command.
 const GIT_ALIAS_ENVIRONMENT = /^GIT_CONFIG_(?:KEY_\d+|PARAMETERS)=.*alias\./i;
 // Global git options that take their value as the next argument.
 const GIT_OPTIONS_WITH_VALUE = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--attr-source"]);
+// The same for xargs, and programs that run the command that follows them.
+const XARGS_OPTION_WITH_VALUE = /^(?:-[0oprtx]*[adEIJLnPRsS]|--(?:arg-file|delimiter|max-args|max-chars|max-procs|process-slot-var))$/;
+const COMMAND_WRAPPERS = new Set(["command", "env", "nice", "nohup", "sudo", "time"]);
 const ENVIRONMENT_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/;
 // A quoted word can hold a whole command line, as in `sh -c "git push"`.
 const NESTED_COMMAND = /[\s;|&()<>`"'\\]/;
 const MAX_NESTING = 8;
+// Stands in a word for the output of `$(...)`, backticks, or `<(...)`, known only at run time.
+const SUBSTITUTED = "\ufffd";
 
 const ANSI_C_ESCAPES = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
 
@@ -52,7 +58,7 @@ function readAnsiCString(text, start) {
       index += 1;
       continue;
     }
-    const numeric = /^(?:x([0-9a-f]{1,2})|u([0-9a-f]{1,4})|U([0-9a-f]{1,8})|([0-7]{1,3}))/i.exec(text.slice(index + 1, index + 10));
+    const numeric = /^(?:x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|([0-7]{1,3}))/.exec(text.slice(index + 1, index + 10));
     if (numeric) {
       const code = numeric[4] !== undefined ? Number.parseInt(numeric[4], 8) : Number.parseInt(numeric[1] ?? numeric[2] ?? numeric[3], 16);
       value += code <= 0x10ffff ? String.fromCodePoint(code) : "";
@@ -66,16 +72,35 @@ function readAnsiCString(text, start) {
   return { value, end: index + 1 };
 }
 
+/** Reads the backtick substitution whose content starts at `start`. */
+function readBackticks(text, start, inDoubleQuotes) {
+  let end = start;
+  while (end < text.length && text[end] !== "`") {
+    end += text[end] === "\\" ? 2 : 1;
+  }
+  return { value: text.slice(start, end).replace(inDoubleQuotes ? /\\([\\`$"])/g : /\\([\\`$])/g, "$1"), end: end + 1 };
+}
+
 /**
  * Splits a command line into commands and each command into words, with quotes and backslashes
  * removed as the shell removes them. The targets of redirections come back in `redirected`, apart
- * from the words, because `git >log push` still runs `git push`.
+ * from the words, because `git >log push` still runs `git push`. The commands inside a substitution
+ * are listed on their own, and the word that holds it continues: `git -C $(pwd) push` is one command.
  * @returns {{ words: string[], redirected: string[] }[]}
  */
 export function splitShellCommands(commandLine) {
-  // `$IFS` is a common stand-in for a space.
-  const text = String(commandLine ?? "").replace(/\$(?:\{IFS\}|IFS\b)/g, " ");
+  /** @type {{ words: string[], redirected: string[] }[]} */
   const commands = [];
+  // `$IFS` is a common stand-in for a space.
+  readCommands(String(commandLine ?? "").replace(/\$(?:\{IFS\}|IFS\b)/g, " "), 0, false, commands);
+  return commands;
+}
+
+/**
+ * Adds the commands from `start` on to `commands` and returns where they end: after the closing
+ * parenthesis when `inParentheses`, else at the end of the text.
+ */
+function readCommands(text, start, inParentheses, commands) {
   let current = { words: [], redirected: [] };
   let word = "";
   let inWord = false;
@@ -97,8 +122,23 @@ export function splitShellCommands(commandLine) {
     }
     current = { words: [], redirected: [] };
   };
+  let index = start;
+  /** Reads the substitution at `index`, if there is one, in place of a part of the word. */
+  const readSubstitution = (inDoubleQuotes) => {
+    if (text[index] === "`") {
+      const { value, end } = readBackticks(text, index + 1, inDoubleQuotes);
+      readCommands(value, 0, false, commands);
+      index = end;
+    } else if (text[index + 1] === "(" && (text[index] === "$" || (!inDoubleQuotes && /[<>]/.test(text[index])))) {
+      index = readCommands(text, index + 2, true, commands);
+    } else {
+      return false;
+    }
+    word += SUBSTITUTED;
+    inWord = true;
+    return true;
+  };
 
-  let index = 0;
   while (index < text.length) {
     const char = text[index];
     const next = text[index + 1];
@@ -126,13 +166,15 @@ export function splitShellCommands(commandLine) {
         if (text[index] === "\\" && /["\\$`\n]/.test(text[index + 1] ?? "")) {
           word += text[index + 1] === "\n" ? "" : text[index + 1];
           index += 2;
-        } else {
+        } else if (!readSubstitution(true)) {
           word += text[index];
           index += 1;
         }
       }
       index += 1;
-    } else if ((char === "<" || char === ">") && next !== "(") {
+    } else if (readSubstitution(false)) {
+      continue;
+    } else if (char === "<" || char === ">") {
       // The digits of `2>file` belong to the redirection.
       if (/^\d+$/.test(word)) {
         word = "";
@@ -146,9 +188,15 @@ export function splitShellCommands(commandLine) {
     } else if (char === "&" && next === ">") {
       endWord();
       index += 1;
-    } else if (/[;|&\n()`]/.test(char) || ((char === "$" || char === "<" || char === ">") && next === "(")) {
+    } else if (char === "(") {
+      endCommand();
+      index = readCommands(text, index + 1, true, commands);
+    } else if (/[;|&\n)]/.test(char)) {
       endCommand();
       index += 1;
+      if (char === ")" && inParentheses) {
+        return index;
+      }
     } else if (/\s/.test(char)) {
       endWord();
       index += 1;
@@ -159,7 +207,7 @@ export function splitShellCommands(commandLine) {
     }
   }
   endCommand();
-  return commands;
+  return index;
 }
 
 function commandName(word, ignoreCase) {
@@ -168,6 +216,9 @@ function commandName(word, ignoreCase) {
 }
 
 function guardedSubcommand(subcommand, rest) {
+  if (subcommand === "config" && rest.some((word) => GIT_ALIAS_SETTING.test(word))) {
+    return GIT_ALIAS_DEFINED;
+  }
   if (GUARDED_GIT_SUBCOMMANDS.has(subcommand)) {
     return `git ${subcommand}`;
   }
@@ -176,10 +227,24 @@ function guardedSubcommand(subcommand, rest) {
   return action ? `git ${subcommand} ${action}` : null;
 }
 
-function findInWords(words, ignoreCase) {
+/** Whether the xargs at `start` runs the word at `index`, and does not just pass it on. */
+function xargsRuns(words, names, start, index) {
+  let cursor = start + 1;
+  while (cursor < index && (words[cursor] === "" || words[cursor].startsWith("-"))) {
+    cursor += XARGS_OPTION_WITH_VALUE.test(words[cursor]) ? 2 : 1;
+  }
+  while (cursor < index && (COMMAND_WRAPPERS.has(names[cursor]) || ENVIRONMENT_ASSIGNMENT.test(words[cursor]))) {
+    cursor += 1;
+  }
+  return cursor === index;
+}
+
+function findInWords(shellWords, ignoreCase) {
+  // The output of a substitution may be empty: `git push$(true)` pushes, and so does `git $(true) push`.
+  const words = shellWords.map((word) => word.replaceAll(SUBSTITUTED, ""));
   const names = words.map((word) => commandName(word, ignoreCase));
-  if (words.some((word) => GIT_ALIAS_ENVIRONMENT.test(word)) || (names.includes("git") && words.some((word) => GIT_ALIAS_DEFINITION.test(word)))) {
-    return "git config alias.*";
+  if (words.some((word) => GIT_ALIAS_ENVIRONMENT.test(word))) {
+    return GIT_ALIAS_DEFINED;
   }
   const first = words.findIndex((word) => !ENVIRONMENT_ASSIGNMENT.test(word));
   for (let index = 0; index < words.length; index += 1) {
@@ -194,12 +259,17 @@ function findInWords(words, ignoreCase) {
       continue;
     }
     let cursor = index + 1;
-    while (cursor < words.length && words[cursor].startsWith("-")) {
-      cursor += GIT_OPTIONS_WITH_VALUE.has(words[cursor]) ? 2 : 1;
+    while (cursor < words.length && (words[cursor] === "" || words[cursor].startsWith("-"))) {
+      const option = words[cursor];
+      const setting = option === "-c" || option === "--config-env" ? words[cursor + 1] : option.replace(/^--config-env=/, "");
+      if (GIT_ALIAS_SETTING.test(setting ?? "")) {
+        return GIT_ALIAS_DEFINED;
+      }
+      cursor += GIT_OPTIONS_WITH_VALUE.has(option) ? 2 : 1;
     }
     if (cursor >= words.length) {
       // `echo push | xargs git`: the subcommand comes from the input.
-      if (names.slice(0, index).includes("xargs")) {
+      if (names.slice(0, index).some((name, start) => name === "xargs" && xargsRuns(words, names, start, index))) {
         return "xargs git";
       }
       continue;
@@ -215,9 +285,10 @@ function findInWords(words, ignoreCase) {
 
 /**
  * Returns the guarded git command (`git commit`, `git push`, `git merge`, ...) that the command line
- * runs, or `git config alias.*` when it defines a git alias, else null. Words that hold a command
- * line themselves, as in `sh -c "git push"`, are checked too. Existing aliases, scripts, and
- * commands built at run time (`eval`, variables, globs, braces) are not, so this is a guardrail.
+ * runs, or `git config alias.*` when it defines a git alias, else null. Command substitutions and
+ * words that hold a command line themselves, as in `sh -c "git push"`, are checked too. Existing
+ * aliases, scripts, and commands built at run time (`eval`, variables, globs, braces) are not, so
+ * this is a guardrail.
  */
 export function findGuardedGitCommand(commandLine, platform = process.platform, depth = 0) {
   // On macOS and Windows, `GIT push` runs git as well.

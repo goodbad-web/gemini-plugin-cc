@@ -4,6 +4,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  collectNewCommits,
   collectReviewContext,
   describeChangedPaths,
   describeRefChanges,
@@ -13,7 +14,8 @@ import {
   listRepositoryFiles,
   resolveReviewTarget,
   snapshotChangedPaths,
-  snapshotRefs
+  snapshotRefs,
+  snapshotWorkingTree
 } from "../plugins/gemini/scripts/lib/git.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
 
@@ -363,7 +365,8 @@ test("collectReviewContext recognizes the diffs of quoted names, submodules, and
   const target = resolveReviewTarget(cwd, { scope: "working-tree" });
   const context = collectReviewContext(cwd, target, { maxInlineDiffBytes: 8192 });
   assert.equal(context.inputMode, "truncated-diff");
-  assert.match(context.content, /Submodule m-sub [0-9a-f]+\.\.[0-9a-f]+:/);
+  assert.match(context.content, /diff --git a\/m-sub b\/m-sub\n[\s\S]*\+Subproject commit/);
+  assert.match(context.content, /diff --git a\/m-sub\/inner\.js b\/m-sub\/inner\.js\n[\s\S]*\+export const inner = 2;/);
   assert.match(context.content, /diff --cc conflict\.js/);
   assert.deepEqual(context.omittedFiles, ["z.js"]);
 
@@ -371,6 +374,94 @@ test("collectReviewContext recognizes the diffs of quoted names, submodules, and
   fs.writeFileSync(path.join(sub, "inner.js"), `export const inner = '${"z".repeat(16384)}';\n`);
   run("git", ["commit", "-am", "large inner change"], { cwd: sub });
   assert.deepEqual(collectReviewContext(cwd, target, { maxInlineDiffBytes: 8192 }).omittedFiles, ["m-sub", "z.js"]);
+});
+
+/** A repository with a submodule in lib/sub, which has another one in deep. */
+function makeNestedSubmodules() {
+  const cwd = makeTempDir();
+  const sub = path.join(cwd, "lib", "sub");
+  const deep = path.join(sub, "deep");
+  fs.mkdirSync(deep, { recursive: true });
+  for (const [folder, name] of [[deep, "deep.js"], [sub, "inner.js"], [cwd, "app.js"]]) {
+    initGitRepo(folder);
+    fs.writeFileSync(path.join(folder, name), "export const value = 1;\n");
+    run("git", ["-c", "advice.addEmbeddedRepo=false", "add", "."], { cwd: folder });
+    run("git", ["commit", "-m", "init"], { cwd: folder });
+  }
+  return { cwd, sub, deep };
+}
+
+test("submodule diffs run no external diff program or text converter", { skip: process.platform === "win32" }, () => {
+  const { cwd, sub, deep } = makeNestedSubmodules();
+  const marker = path.join(makeTempDir(), "ran");
+  const script = path.join(makeTempDir(), "driver.sh");
+  fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\necho DRIVER\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(sub, ".gitattributes"), "*.js diff=custom\n");
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const value = 2;\n");
+  fs.writeFileSync(path.join(deep, "deep.js"), "export const value = 3;\n");
+  // As in the user's global config, which every repository reads.
+  const config = path.join(makeTempDir(), "gitconfig");
+  fs.writeFileSync(config, `[diff]\n\texternal = ${script}\n[diff "custom"]\n\ttextconv = ${script}\n\tcommand = ${script}\n`);
+  const before = process.env.GIT_CONFIG_GLOBAL;
+  process.env.GIT_CONFIG_GLOBAL = config;
+  try {
+    const { content } = collectReviewContext(cwd, resolveReviewTarget(cwd, { scope: "working-tree" }));
+    assert.match(content, /--- a\/lib\/sub\/inner\.js\n\+\+\+ b\/lib\/sub\/inner\.js\n[\s\S]*\+export const value = 2;/);
+    assert.match(content, /--- a\/lib\/sub\/deep\/deep\.js\n[\s\S]*\+export const value = 3;/);
+    assert.doesNotMatch(content, /DRIVER/);
+    const snapshot = snapshotWorkingTree(cwd);
+    // Another edit of a submodule that was modified before still shows.
+    fs.writeFileSync(path.join(deep, "deep.js"), "export const value = 4;\n");
+    assert.notEqual(snapshotWorkingTree(cwd).digest, snapshot.digest);
+  } finally {
+    if (before === undefined) {
+      delete process.env.GIT_CONFIG_GLOBAL;
+    } else {
+      process.env.GIT_CONFIG_GLOBAL = before;
+    }
+  }
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test("branch reviews and commit reviews work with a file called HEAD", () => {
+  const cwd = makeTempDir();
+  initGitRepo(cwd);
+  fs.writeFileSync(path.join(cwd, "HEAD"), "one\n");
+  run("git", ["add", "."], { cwd });
+  run("git", ["commit", "-m", "init"], { cwd });
+  assert.match(collectNewCommits(cwd, null, Date.now() - 60000, 8192), /\+one\n/);
+  run("git", ["checkout", "-b", "feature"], { cwd });
+  fs.writeFileSync(path.join(cwd, "HEAD"), "two\n");
+  run("git", ["commit", "-am", "two"], { cwd });
+  assert.match(collectReviewContext(cwd, resolveReviewTarget(cwd, { base: "main" })).content, /-one\n\+two\n/);
+  assert.match(collectNewCommits(cwd, "main", Date.now() - 60000, 8192), /-one\n\+two\n/);
+});
+
+test("branch reviews show the commits of a submodule, also of a new one", { skip: process.platform === "win32" }, () => {
+  const { cwd, sub } = makeNestedSubmodules();
+  run("git", ["checkout", "-b", "feature"], { cwd });
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const value = 2;\n");
+  run("git", ["commit", "-am", "inner"], { cwd: sub });
+  const added = path.join(cwd, "added");
+  fs.mkdirSync(added);
+  initGitRepo(added);
+  fs.writeFileSync(path.join(added, "new.js"), "export const added = true;\n");
+  run("git", ["add", "."], { cwd: added });
+  run("git", ["commit", "-m", "new"], { cwd: added });
+  run("git", ["-c", "advice.addEmbeddedRepo=false", "add", "."], { cwd });
+  run("git", ["commit", "-m", "bump"], { cwd });
+  // Edits after the commit are no part of the branch.
+  fs.writeFileSync(path.join(sub, "inner.js"), "export const value = 'later';\n");
+
+  const target = resolveReviewTarget(cwd, { base: "main" });
+  const { content } = collectReviewContext(cwd, target);
+  assert.match(content, /\+\+\+ b\/lib\/sub\/inner\.js\n[\s\S]*\+export const value = 2;/);
+  assert.match(content, /\+\+\+ b\/added\/new\.js\n[\s\S]*\+export const added = true;/);
+  assert.doesNotMatch(content, /later/);
+
+  // Without its folder, only the superproject's diff is left.
+  fs.renameSync(path.join(sub, ".git"), path.join(sub, "moved"));
+  assert.match(collectReviewContext(cwd, target).content, /diff --git a\/lib\/sub b\/lib\/sub\n/);
 });
 
 test("collectReviewContext caps the commit log and the diff stat", () => {

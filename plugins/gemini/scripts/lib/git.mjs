@@ -10,9 +10,7 @@ const MAX_UNTRACKED_BYTES = 64 * 1024;
 // Read-only Gemini runs cannot call git themselves, so review context always carries the
 // diff. Above this budget the diff is cut at a file boundary and omitted files are listed.
 const DEFAULT_INLINE_DIFF_MAX_BYTES = 1024 * 1024;
-// The prefixes are named because diff.noprefix and diff.mnemonicPrefix would change the headers that
-// isHeaderOf reads.
-const DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--submodule=diff", "--src-prefix=a/", "--dst-prefix=b/"];
+const SUBMODULE_MODE = "160000";
 // agy's model can view files but cannot list folders or search, so read-only runs get a file list.
 const REPOSITORY_FILE_LIST_MAX_BYTES = 32 * 1024;
 // Caps for review-context sections that grow with the number of files, such as a repository with
@@ -96,7 +94,88 @@ function truncateUtf8(text, maxBytes) {
   return buffer.subarray(0, maxBytes).toString("utf8").replace(/�$/, "");
 }
 
-const DIFF_FILE_START = /^(?:diff --(?:git|cc|combined) |Submodule )/gm;
+/** The options of every diff the plugin reads, for a repository at `folder` ("" or "path/"). */
+function diffOptions(folder = "") {
+  // The prefixes are named because diff.noprefix and diff.mnemonicPrefix would change the headers
+  // that isHeaderOf reads. For --submodule, see readSubmoduleDiffs.
+  return ["--no-ext-diff", "--no-textconv", "--submodule=short", `--src-prefix=a/${folder}`, `--dst-prefix=b/${folder}`];
+}
+
+/** The id of the tree without files, to compare with where there is no commit. */
+function emptyTree(cwd) {
+  return gitChecked(cwd, ["hash-object", "-t", "tree", "--stdin"], { input: "" }).stdout.trim();
+}
+
+/**
+ * The submodules among `files` that `git diff <revisions>` reports, each with its folder and the
+ * revisions of its own diff. Only checked-out ones: the others have nothing to compare.
+ */
+function listChangedSubmodules(cwd, revisions, files) {
+  const root = fs.realpathSync(cwd);
+  const candidates = files.filter((file) => {
+    const directory = path.join(root, file);
+    try {
+      // Not through a symlink, which could lead out of the repository.
+      return fs.realpathSync(directory) === directory && fs.existsSync(path.join(directory, ".git"));
+    } catch {
+      return false;
+    }
+  });
+  if (candidates.length === 0) {
+    return [];
+  }
+  const raw = gitChecked(cwd, ["--literal-pathspecs", "diff", "--raw", "-z", "--no-abbrev", "--no-renames", ...revisions, "--", ...candidates]);
+  const fields = String(raw.stdout).split("\0");
+  // With one revision or none, git compares with the working tree.
+  const withWorkingTree = revisions.length < 2 && !revisions.includes("--cached");
+  const submodules = [];
+  // Each entry is ":<old mode> <new mode> <old id> <new id> <status>", then the path.
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const [oldMode, newMode, oldId, newId, status] = fields[index].slice(1).split(" ");
+    if (newMode !== SUBMODULE_MODE || status === "U") {
+      continue;
+    }
+    const directory = path.join(root, fields[index + 1]);
+    const from = oldMode === SUBMODULE_MODE ? oldId : emptyTree(directory);
+    submodules.push({ file: fields[index + 1], directory, revisions: withWorkingTree ? [from] : [from, newId] });
+  }
+  return submodules;
+}
+
+/**
+ * Reads the diffs inside the changed submodules among `files`, within a budget. `--submodule=diff`
+ * would do the same, but it starts a `git diff` of its own in each submodule, which runs external
+ * diff programs and text converters whatever the options say. Returns the text and the submodules
+ * whose diff is missing or cut short.
+ */
+function readSubmoduleDiffs(cwd, revisions, files, budgetBytes, options = {}) {
+  const { folder = "", extraOptions = [] } = options;
+  const omitted = [];
+  let text = "";
+  for (const submodule of listChangedSubmodules(cwd, revisions, files)) {
+    const budget = budgetBytes - Buffer.byteLength(text, "utf8");
+    if (budget <= 0) {
+      omitted.push(submodule.file);
+      continue;
+    }
+    const inner = `${folder}${submodule.file}/`;
+    try {
+      const own = readGitOutputWithinBudget(submodule.directory, ["diff", ...diffOptions(inner), ...extraOptions, ...submodule.revisions], budget);
+      const ownText = own.overflowed ? `${truncateUtf8(own.text, budget)}\n` : own.text;
+      const nestedFiles = listFilesZ(submodule.directory, ["diff", "--name-only", ...submodule.revisions]);
+      const nested = readSubmoduleDiffs(submodule.directory, submodule.revisions, nestedFiles, budget - Buffer.byteLength(ownText, "utf8"), { folder: inner, extraOptions });
+      text += ownText + nested.text;
+      if (own.overflowed || nested.omitted.length > 0) {
+        omitted.push(submodule.file);
+      }
+    } catch {
+      // Its commits were not fetched. The diff of the repository around it still names them.
+    }
+  }
+  return { text, omitted };
+}
+
+const DIFF_FILE_START = /^diff --(?:git|cc|combined) /gm;
 const C_ESCAPES = { "\x07": "\\a", "\b": "\\b", "\t": "\\t", "\n": "\\n", "\v": "\\v", "\f": "\\f", "\r": "\\r", '"': '\\"', "\\": "\\\\" };
 
 /** How git prints a path in a diff header: with quotes and escapes when it has special characters. */
@@ -105,7 +184,7 @@ function quoteDiffPath(file) {
   return escaped === file ? file : `"${escaped}"`;
 }
 
-/** The header lines in a diff, one for each file or submodule, with where they start. */
+/** The header lines in a diff, one for each file, with where they start. */
 function listDiffHeaders(text) {
   return [...text.matchAll(DIFF_FILE_START)].map(({ index }) => {
     const end = text.indexOf("\n", index);
@@ -115,9 +194,6 @@ function listDiffHeaders(text) {
 
 /** Whether a header line from listDiffHeaders starts the diff of `file`. */
 function isHeaderOf(line, file) {
-  if (line.startsWith("Submodule ")) {
-    return line.startsWith(`Submodule ${file} `);
-  }
   // Unmerged files have a combined diff, whose header names the file without a prefix.
   const name = line.startsWith("diff --git ") ? `b/${file}` : file;
   return line.endsWith(` ${quoteDiffPath(name)}`);
@@ -140,10 +216,14 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes) {
       section.files.forEach((file) => omitted.add(file));
       continue;
     }
-    const { text, overflowed } = readGitOutputWithinBudget(cwd, section.args, remaining);
+    const { text, overflowed } = readGitOutputWithinBudget(cwd, ["diff", ...diffOptions(), ...section.revisions], remaining);
     if (!overflowed) {
-      kept.push({ title: section.title, body: text });
-      remaining -= Buffer.byteLength(text, "utf8");
+      const submodules = readSubmoduleDiffs(cwd, section.revisions, section.files, remaining - Buffer.byteLength(text, "utf8"));
+      const isCut = submodules.omitted.length > 0;
+      kept.push({ title: isCut ? `${section.title} (truncated)` : section.title, body: text + submodules.text });
+      remaining = isCut ? 0 : remaining - Buffer.byteLength(text + submodules.text, "utf8");
+      truncated ||= isCut;
+      submodules.omitted.forEach((file) => omitted.add(file));
       continue;
     }
 
@@ -154,12 +234,15 @@ function collectDiffsWithinBudget(cwd, sections, budgetBytes) {
     // The last file is the one that was cut. When even the first one did not fit, it is shown cut
     // short.
     const body = last && last.at > 0 ? clipped.slice(0, last.at) : clipped;
-    kept.push({ title: `${section.title} (truncated)`, body });
+    // Submodules come after the files, in what the cut left of the budget.
+    const submodules = readSubmoduleDiffs(cwd, section.revisions, section.files, remaining - Buffer.byteLength(body, "utf8"));
+    submodules.omitted.forEach((file) => omitted.add(file));
+    kept.push({ title: `${section.title} (truncated)`, body: body + submodules.text });
     remaining = 0;
 
     const complete = headers.slice(0, -1).map(({ line }) => line);
     for (const file of section.files) {
-      const isCut = Boolean(last) && (isHeaderOf(last.line, file) || last.line.startsWith(`diff --git a/${file}/`));
+      const isCut = Boolean(last) && isHeaderOf(last.line, file);
       if (isCut || !complete.some((line) => isHeaderOf(line, file))) {
         omitted.add(file);
       }
@@ -174,6 +257,8 @@ function buildBranchComparison(cwd, baseRef) {
   return {
     mergeBase,
     commitRange: `${mergeBase}..HEAD`,
+    // Ids only: git refuses the name HEAD next to another revision when a file is called that.
+    diffRevisions: [mergeBase, gitChecked(cwd, ["rev-parse", "--verify", "HEAD"]).stdout.trim()],
     reviewRange: `${baseRef}...HEAD`
   };
 }
@@ -468,8 +553,8 @@ function collectWorkingTreeContext(cwd, state, budgetBytes) {
   const diffs = collectDiffsWithinBudget(
     cwd,
     [
-      { title: "Staged Diff", args: ["diff", "--cached", ...DIFF_ARGS], files: state.staged },
-      { title: "Unstaged Diff", args: ["diff", ...DIFF_ARGS], files: state.unstaged }
+      { title: "Staged Diff", revisions: ["--cached"], files: state.staged },
+      { title: "Unstaged Diff", revisions: [], files: state.unstaged }
     ],
     budgetBytes
   );
@@ -494,19 +579,19 @@ function collectWorkingTreeContext(cwd, state, budgetBytes) {
 
 function collectBranchContext(cwd, baseRef, budgetBytes, comparison = buildBranchComparison(cwd, baseRef)) {
   const currentBranch = getCurrentBranch(cwd);
-  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", comparison.commitRange]);
+  const changedFiles = listFilesZ(cwd, ["diff", "--name-only", ...comparison.diffRevisions]);
   const logOutput = gitChecked(cwd, ["log", "--oneline", "--decorate", "--no-show-signature", comparison.commitRange])
     .stdout.trim()
     .split("\n")
     .map((line) => (line.length > COMMIT_SUBJECT_MAX_CHARS ? `${line.slice(0, COMMIT_SUBJECT_MAX_CHARS)}...` : line))
     .join("\n");
   // The last line has the totals, so it stays when files are left out.
-  const statLines = gitChecked(cwd, ["diff", "--stat", comparison.commitRange]).stdout.trim().split("\n");
+  const statLines = gitChecked(cwd, ["diff", "--stat", ...comparison.diffRevisions]).stdout.trim().split("\n");
   const statTotals = statLines.pop() ?? "";
   const diffStat = [...(statLines.length > 0 ? [capLines(statLines.join("\n"), DIFF_STAT_MAX_BYTES, "files")] : []), statTotals].join("\n");
   const diffs = collectDiffsWithinBudget(
     cwd,
-    [{ title: "Branch Diff", args: ["diff", ...DIFF_ARGS, comparison.commitRange], files: changedFiles }],
+    [{ title: "Branch Diff", revisions: comparison.diffRevisions, files: changedFiles }],
     budgetBytes
   );
 
@@ -535,18 +620,28 @@ export function getHeadCommit(cwd) {
 }
 
 /**
- * The log and diff of the commits since `baseCommit`, or null when none of them was made after
- * `since` (milliseconds): switching to another branch also moves HEAD, but adds no work.
+ * The log and diff of the commits since `baseCommit` (null: since before the first one), or null
+ * when none of them was made after `since` (milliseconds): switching to another branch also moves
+ * HEAD, but adds no work.
  */
 export function collectNewCommits(cwd, baseCommit, since, maxBytes) {
   const repoRoot = getRepoRoot(cwd);
+  const head = getHeadCommit(repoRoot);
+  if (!head) {
+    return null;
+  }
   // git compares whole seconds.
-  const args = ["rev-list", "--count", `--since=${Math.floor(since / 1000)}`, `${baseCommit}..HEAD`];
+  const args = ["rev-list", "--count", `--since=${Math.floor(since / 1000)}`, baseCommit ? `${baseCommit}..${head}` : head];
   const count = git(repoRoot, args);
   if (count.error || count.status !== 0 || Number(count.stdout.trim()) === 0) {
     return null;
   }
-  return collectBranchContext(repoRoot, baseCommit, maxBytes).content;
+  if (baseCommit) {
+    return collectBranchContext(repoRoot, baseCommit, maxBytes).content;
+  }
+  const tree = emptyTree(repoRoot);
+  const wholeHistory = { mergeBase: tree, commitRange: head, diffRevisions: [tree, head], reviewRange: head };
+  return collectBranchContext(repoRoot, tree, maxBytes, wholeHistory).content;
 }
 
 function buildCollectionGuidance(details) {
@@ -628,6 +723,17 @@ function hashText(hash, text) {
   hash.update("\u0000");
 }
 
+/** The diffs inside the submodules that `git status -z` lists, or null when they are too large. */
+function snapshotSubmodules(root, status) {
+  const files = String(status).split("\0").filter(Boolean).map((entry) => entry.slice(3));
+  try {
+    const diffs = [[], ["--cached"]].map((revisions) => readSubmoduleDiffs(root, revisions, files, SNAPSHOT_MAX_BYTES, { extraOptions: ["--binary"] }));
+    return diffs.some((diff) => diff.omitted.length > 0) ? null : diffs.map((diff) => diff.text).join("\0");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Captures enough of the working tree to tell whether a read-only run changed anything:
  * HEAD, status, staged and unstaged diffs, and the size and mtime of untracked files.
@@ -640,9 +746,13 @@ export function snapshotWorkingTree(cwd) {
   }
   const root = top.stdout.trim();
   const status = git(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"], { maxBuffer: SNAPSHOT_MAX_BYTES });
-  const unstaged = git(root, ["diff", ...DIFF_ARGS, "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
-  const staged = git(root, ["diff", "--cached", ...DIFF_ARGS, "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
+  const unstaged = git(root, ["diff", ...diffOptions(), "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
+  const staged = git(root, ["diff", "--cached", ...diffOptions(), "--binary"], { maxBuffer: SNAPSHOT_MAX_BYTES });
   if ([status, unstaged, staged].some((result) => result.error)) {
+    return null;
+  }
+  const submodules = snapshotSubmodules(root, status.stdout);
+  if (submodules === null) {
     return null;
   }
   const head = git(root, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout.trim();
@@ -652,6 +762,7 @@ export function snapshotWorkingTree(cwd) {
   hashText(hash, status.stdout);
   hashText(hash, unstaged.stdout);
   hashText(hash, staged.stdout);
+  hashText(hash, submodules);
   for (const entry of entries) {
     if (!entry.startsWith("?? ")) {
       continue;

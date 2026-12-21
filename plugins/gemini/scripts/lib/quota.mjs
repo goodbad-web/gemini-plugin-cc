@@ -24,6 +24,8 @@ const MAX_TEXT = 200;
 const MAX_MODELS = 64;
 // No agy limit lasts longer than a week; a record that says otherwise was not written by the plugin.
 const MAX_BLOCK_MS = 8 * 86_400_000;
+// How far ahead of this process's clock the time of a record may be.
+const MAX_CLOCK_SKEW_MS = 60_000;
 const EFFORT_SUFFIX = /\s*\((?:low|medium|high|xhigh|max|thinking)\)\s*$/i;
 const UNIT_MS = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 };
 
@@ -129,18 +131,26 @@ function cleanText(value) {
 /**
  * Keeps only well-formed blocks. The file lies in a folder other programs can write to (outside a
  * Claude Code session, the temp folder, which sandboxed commands can write), so a block can end
- * runs for at most MAX_BLOCK_MS.
+ * runs for at most MAX_BLOCK_MS after it was recorded, and one without a believable time of
+ * recording is dropped.
  */
 function sanitizeBlocks(blocks, now = Date.now()) {
   if (!Array.isArray(blocks)) {
     return [];
   }
   return blocks
-    .filter((block) => block && typeof block.resetAt === "string" && Number.isFinite(Date.parse(block.resetAt)))
+    .filter(
+      (block) =>
+        block &&
+        typeof block.resetAt === "string" &&
+        Number.isFinite(Date.parse(block.resetAt)) &&
+        typeof block.recordedAt === "string" &&
+        Date.parse(block.recordedAt) <= now + MAX_CLOCK_SKEW_MS
+    )
     .map((block) => ({
       group: cleanText(block.group),
       limit: cleanText(block.limit),
-      resetAt: new Date(Math.min(Date.parse(block.resetAt), now + MAX_BLOCK_MS)).toISOString(),
+      resetAt: new Date(Math.min(Date.parse(block.resetAt), Date.parse(block.recordedAt) + MAX_BLOCK_MS)).toISOString(),
       recordedAt: cleanText(block.recordedAt),
       models: (Array.isArray(block.models) ? block.models : [])
         .filter((model) => typeof model === "string" && /^[a-z0-9][a-z0-9.@_-]*$/i.test(model))

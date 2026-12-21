@@ -27,10 +27,12 @@ import {
   resolveModelAlias,
   runAgyTurn,
   sandboxedWriteSettings,
-  terminateAgyProcessTrees
+  terminateAgyProcessTrees,
+  versionAtLeast
 } from "../plugins/gemini/scripts/lib/agy.mjs";
 import { buildEnv, FAKE_MODELS, installFakeAgy, readFakeAgyState } from "./fake-agy-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
+import { binaryAvailable } from "../plugins/gemini/scripts/lib/process.mjs";
 
 // A Claude Code session with this plugin installed exports its data dir into every Bash call, and
 // the guard folder would then go there.
@@ -385,7 +387,37 @@ test("describeSandbox defaults on for macOS and Linux and honors the repository 
 test("parseAgyVersion extracts semver from version output", () => {
   assert.equal(parseAgyVersion("1.3.5\n"), "1.3.5");
   assert.equal(parseAgyVersion("agy 1.4.0-beta.1"), "1.4.0-beta.1");
+  assert.equal(parseAgyVersion("agy 2.0"), "2.0");
   assert.equal(parseAgyVersion("nothing"), null);
+});
+
+test("versionAtLeast orders prereleases before their release and trusts unknown formats", () => {
+  for (const version of ["1.5.22", "1.5.30", "1.6.0-beta.1", "2.0", "2026 winter"]) {
+    assert.equal(versionAtLeast(version, "1.5.22"), true, version);
+  }
+  for (const version of ["1.5.21", "1.5.22-beta.1", "1.5", "0.9.99"]) {
+    assert.equal(versionAtLeast(version, "1.5.22"), false, version);
+  }
+});
+
+test("a busy server is not mistaken for a missing model or a used-up quota", () => {
+  const kindOf = (error) => classifyRunError({ exitCode: 1, result: { status: "ERROR", error } }).kind;
+  assert.equal(kindOf("503: The model gemini-4-neon is not available right now due to high demand."), "capacity");
+  assert.equal(kindOf("429 RESOURCE_EXHAUSTED: The model is overloaded. Please try again later."), "capacity");
+  assert.equal(kindOf("No capacity available for model gemini-4-neon on the server"), "capacity");
+  // Limits of the account stay quota failures, whatever else the line says.
+  assert.equal(kindOf("You have exhausted your capacity on this model. Your quota will reset after 2h."), "quota");
+  assert.equal(kindOf("429 RESOURCE_EXHAUSTED"), "quota");
+  assert.equal(kindOf("Error: model gemini-4-neon is not available for this account"), "model");
+});
+
+test("an agy that does not answer is reported instead of waited for", { skip: process.platform === "win32" }, () => {
+  const script = path.join(makeTempDir(), "agy");
+  // Ignores SIGTERM, as a hung process can.
+  fs.writeFileSync(script, `#!${process.execPath}\nprocess.on("SIGTERM", () => {});\nsetInterval(() => {}, 1000);\n`, { mode: 0o755 });
+  const status = binaryAvailable(script, ["--version"], { timeout: 1000 });
+  assert.equal(status.available, false);
+  assert.match(status.detail, /agy --version` did not answer within 1 seconds/);
 });
 
 test("resolveAgyBinary prefers the override, then PATH, then the app bundle", () => {

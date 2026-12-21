@@ -10,6 +10,8 @@ export function runCommand(command, args = [], options = {}) {
     input: options.input,
     maxBuffer: options.maxBuffer,
     timeout: options.timeout,
+    // A command that ignores SIGTERM would hold up the caller past the time limit.
+    killSignal: options.timeout ? "SIGKILL" : undefined,
     stdio: options.stdio ?? "pipe",
     // Never through a shell, on Windows either: cmd.exe would interpret characters in the arguments,
     // which include repository paths and model names. agy.exe, git.exe, and taskkill.exe start
@@ -45,6 +47,9 @@ export function binaryAvailable(command, versionArgs = ["--version"], options = 
   const result = runCommand(command, versionArgs, options);
   if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ENOENT") {
     return { available: false, detail: "not found" };
+  }
+  if (result.error && /** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") {
+    return { available: false, detail: `\`${[command, ...versionArgs].join(" ")}\` did not answer within ${Math.round(options.timeout / 1000)} seconds` };
   }
   if (result.error) {
     return { available: false, detail: result.error.message };

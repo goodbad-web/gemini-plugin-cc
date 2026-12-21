@@ -92,6 +92,9 @@ export const WRITE_TASK_CONSTRAINTS = [
 const QUOTA_HINT = "Models in the same agy model group share one limit; run `agy usage` to see which groups have quota left and when each limit resets.";
 // `agy usage` and `agy models` ask the server, which takes a few seconds.
 const USAGE_TIMEOUT_MS = 20 * 1000;
+const MODELS_TIMEOUT_MS = 60 * 1000;
+// `agy --version` and `agy --help` answer at once, except for the first start after an update.
+const INFO_TIMEOUT_MS = 30 * 1000;
 // agy's "Resets in" and `agy usage` are read a few seconds apart; a larger gap means another limit.
 const RESET_MATCH_MS = 15 * 60 * 1000;
 const AUTH_PROBE_PROMPT = "Reply with exactly the word OK and nothing else.";
@@ -184,19 +187,28 @@ function emitLogEvent(onProgress, options = {}) {
 }
 
 export function parseAgyVersion(text) {
-  const match = String(text ?? "").match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/);
+  const match = String(text ?? "").match(/\b(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)\b/);
   return match ? match[1] : null;
 }
 
-function versionAtLeast(version, minimum) {
-  const parts = (text) => String(text ?? "").split("-")[0].split(".").map(Number);
-  const [left, right] = [parts(version), parts(minimum)];
-  for (let index = 0; index < right.length; index += 1) {
-    if (left[index] !== right[index]) {
-      return left[index] > right[index];
+/**
+ * Compares a version with a release. A prerelease of `minimum` is older than `minimum`. A version
+ * that cannot be read counts as new enough: every agy the plugin knows reports x.y.z, so an unknown
+ * format is a later one, and guessing "old" would drop the sandbox rules without a word.
+ */
+export function versionAtLeast(version, minimum) {
+  const match = /^(\d+)\.(\d+)(?:\.(\d+))?(-)?/.exec(String(version ?? ""));
+  if (!match) {
+    return true;
+  }
+  const required = minimum.split(".").map(Number);
+  for (let index = 0; index < required.length; index += 1) {
+    const part = Number(match[index + 1] ?? 0);
+    if (part !== required[index]) {
+      return part > required[index];
     }
   }
-  return true;
+  return !match[4];
 }
 
 function isExecutableFile(filePath) {
@@ -246,12 +258,12 @@ export function getAgyAvailability(cwd, options = {}) {
   }
 
   let result;
-  const versionStatus = binaryAvailable(binary, ["--version"], { cwd, env });
+  const versionStatus = binaryAvailable(binary, ["--version"], { cwd, env, timeout: INFO_TIMEOUT_MS });
   if (!versionStatus.available) {
     result = { available: false, version: null, path: binary, detail: versionStatus.detail };
   } else {
     const version = parseAgyVersion(versionStatus.detail) ?? versionStatus.detail;
-    const help = runCommand(binary, ["--help"], { cwd, env });
+    const help = runCommand(binary, ["--help"], { cwd, env, timeout: INFO_TIMEOUT_MS });
     const helpText = `${help.stdout}\n${help.stderr}`;
     const missingFlags = REQUIRED_HELP_FLAGS.filter((flag) => !helpText.includes(flag));
     if (help.error) {
@@ -439,7 +451,7 @@ export function listAgyModels(cwd, options = {}) {
   if (modelListCache.has(availability.path)) {
     return modelListCache.get(availability.path);
   }
-  const result = runCommand(availability.path, ["models"], { cwd, env, timeout: options.timeout });
+  const result = runCommand(availability.path, ["models"], { cwd, env, timeout: options.timeout ?? MODELS_TIMEOUT_MS });
   const models = result.status === 0 ? parseModelList(`${result.stdout}\n${result.stderr}`) : [];
   modelListCache.set(availability.path, models);
   return models;
@@ -772,6 +784,10 @@ function firstLineMatching(text, pattern, except = null) {
   );
 }
 
+// Wording of a server that is busy. Such lines can also say that the model is "not available" or
+// carry the status RESOURCE_EXHAUSTED, but another model or a quota reset would not help.
+const BUSY_SERVER = /\b503\b|high demand|overloaded|capacity|temporarily/i;
+
 function describeDenied(deniedActions) {
   return [...new Set(deniedActions.map((entry) => entry?.display_name || entry?.action).filter(Boolean))].join(", ");
 }
@@ -839,7 +855,8 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
 
   const unavailableLine = firstLineMatching(
     diagnostics,
-    /not recognized as a known model|is no longer available|does not have access to (?:the )?model|not supported in the selected location|model .*not (?:found|available)/i
+    /not recognized as a known model|is no longer available|does not have access to (?:the )?model|not supported in the selected location|model .*not (?:found|available)/i,
+    BUSY_SERVER
   );
   if (unavailableLine && !/invalid model selection/i.test(unavailableLine)) {
     // agy 1.5 rejections can end with the models the account can use.
@@ -902,7 +919,7 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
     };
   }
 
-  const quotaLine = firstLineMatching(diagnostics, /quota|RESOURCE_EXHAUSTED|rate limit|\b429\b/i);
+  const quotaLine = firstLineMatching(diagnostics, /quota|rate limit/i) ?? firstLineMatching(diagnostics, /RESOURCE_EXHAUSTED|\b429\b/i, BUSY_SERVER);
   if (quotaLine) {
     // agy counts quota per model group (all Gemini models share one), not per model.
     const detail = shorten(quotaLine, 240);
@@ -913,7 +930,7 @@ export function classifyRunError({ exitCode, signal, stderr = "", result = null,
     };
   }
 
-  const capacityLine = firstLineMatching(diagnostics, /\b503\b|UNAVAILABLE|high demand|overloaded/i);
+  const capacityLine = firstLineMatching(diagnostics, /UNAVAILABLE/i) ?? firstLineMatching(diagnostics, BUSY_SERVER);
   if (capacityLine) {
     return { kind: "capacity", message: `The model is temporarily unavailable: ${shorten(capacityLine, 240)} Retry later or pick another model with \`--model\`.` };
   }

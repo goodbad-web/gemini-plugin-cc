@@ -173,8 +173,11 @@ function resolveModelChoice(cwd, options, shorthand) {
   if (usesDefault) {
     const saved = getDefaultModel();
     effort ??= saved.effort;
+    model = saved.model;
+  }
+  if (model && effort) {
     // agy rejects an effort next to a name that already ends in one.
-    model = saved.model && effort ? baseModelName(saved.model) : saved.model;
+    model = baseModelName(model);
   }
   if (model && isModelShortcut(model)) {
     const available = listAgyModels(cwd);

@@ -807,6 +807,12 @@ test("Gemini Helium: setup recognizes it, flash prefers it, and efforts fit what
   assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "xhigh");
   assert.match(flash.stdout, /gemini-helium does not offer --effort max \(it offers low, medium, high, xhigh\), so this run used --effort xhigh\./);
 
+  // agy rejects an effort next to a name that ends in one, so the effort option replaces it.
+  const named = companion(["task", "--model", "gemini-helium-high", "--effort", "low", "summarize"], { cwd: repo, env });
+  assert.equal(named.status, 0, named.stderr);
+  assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-helium");
+  assert.equal(flagValue(lastInvocation(binDir).args, "--effort"), "low");
+
   const helium = companion(["review", "helium:medium"], { cwd: repo, env });
   assert.equal(helium.status, 0, helium.stderr);
   assert.equal(flagValue(lastInvocation(binDir).args, "--model"), "gemini-helium");

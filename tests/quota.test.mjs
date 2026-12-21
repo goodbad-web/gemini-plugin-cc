@@ -144,6 +144,22 @@ test("a block lasts at most eight days", () => {
   assert.equal(findQuotaBlock(AGY, "gemini-4-neon", { env, now: Date.parse("2026-12-28T02:00:01Z") }), null);
 });
 
+test("a record someone else wrote cannot block runs for longer", () => {
+  const env = tempEnv();
+  recordQuotaBlocks(AGY, [{ group: "g", limit: "l", resetAt: "2026-12-20T05:30:28Z", models: ["gemini-4-neon"], includesDefault: false }], { env, now: NOW });
+  const plant = (recordedAt) =>
+    fs.writeFileSync(quotaRecordFile(AGY, env), JSON.stringify({ blocks: [{ group: "g", resetAt: "9999-01-01T00:00:00Z", recordedAt, models: ["gemini-4-neon"] }] }));
+
+  plant("2026-12-20T02:00:00Z");
+  assert.ok(findQuotaBlock(AGY, "gemini-4-neon", { env, now: NOW }));
+  // Reading the record does not move the limit forward.
+  assert.equal(findQuotaBlock(AGY, "gemini-4-neon", { env, now: Date.parse("2026-12-28T02:00:01Z") }), null);
+  for (const recordedAt of [undefined, "soon", "9998-12-30T00:00:00Z"]) {
+    plant(recordedAt);
+    assert.equal(findQuotaBlock(AGY, "gemini-4-neon", { env, now: NOW }), null, String(recordedAt));
+  }
+});
+
 test("a malformed record is ignored", () => {
   const env = tempEnv();
   const file = quotaRecordFile(AGY, env);

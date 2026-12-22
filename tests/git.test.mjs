@@ -531,15 +531,16 @@ test("without a base, collectNewCommits leaves out commits from before", () => {
   const old = { ...process.env, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
   fs.writeFileSync(path.join(cwd, "old.js"), "old\n");
   run("git", ["add", "."], { cwd });
-  run("git", ["commit", "-m", "from before"], { cwd, env: old });
+  // No spaces in the messages: on Windows run() goes through a shell.
+  run("git", ["commit", "-m", "from-before"], { cwd, env: old });
   const since = Date.now() - 60000;
   assert.equal(collectNewCommits(cwd, null, since, 8192), null);
   fs.writeFileSync(path.join(cwd, "new.js"), "new\n");
   run("git", ["add", "."], { cwd });
-  run("git", ["commit", "-m", "from now"], { cwd });
+  run("git", ["commit", "-m", "from-now"], { cwd });
   const commits = collectNewCommits(cwd, null, since, 8192);
-  assert.match(commits, /from now[\s\S]*\+new\n/);
-  assert.doesNotMatch(commits, /from before|\+old/);
+  assert.match(commits, /from-now[\s\S]*\+new\n/);
+  assert.doesNotMatch(commits, /from-before|\+old/);
 });
 
 test("collectReviewContext caps the commit log and the diff stat", () => {

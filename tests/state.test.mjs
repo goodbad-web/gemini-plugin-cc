@@ -6,7 +6,6 @@ import assert from "node:assert/strict";
 
 import { makeTempDir } from "./helpers.mjs";
 import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
 
 import {
   isActiveJob,
@@ -23,7 +22,8 @@ import {
   writeJobFile
 } from "../plugins/gemini/scripts/lib/state.mjs";
 
-const STATE_MODULE = fileURLToPath(new URL("../plugins/gemini/scripts/lib/state.mjs", import.meta.url));
+// A URL, because import() takes no Windows path.
+const STATE_MODULE = new URL("../plugins/gemini/scripts/lib/state.mjs", import.meta.url).href;
 
 // A Claude Code session with this plugin installed exports its data dir into every Bash call.
 delete process.env.GEMINI_COMPANION_PLUGIN_DATA;

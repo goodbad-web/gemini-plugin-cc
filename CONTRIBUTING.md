@@ -15,7 +15,7 @@ claude plugin validate --strict plugins/gemini
 - `npm test` runs the suite against a fake `agy` in [`tests/fake-agy-fixture.mjs`](tests/fake-agy-fixture.mjs). The fake speaks agy's stream-json protocol and runs the guard's hooks from `--add-dir` folders, so the guard is tested end to end. Add a behavior there when a test needs new agy output.
 - `npm run test:portable` runs the test files that need no fake `agy`. Use it on Windows, where the fake, a script, cannot stand in for `agy.exe`. Add new test files without it to the script in `package.json`.
 - `npm run build` type-checks the runtime scripts.
-- The runtime has no dependencies and supports Node.js 18.18 and later. CI runs the tests on Node.js 18.18, 20, 22, 24, and 26 on Ubuntu and on Node.js 24 on macOS.
+- The runtime has no dependencies and supports Node.js 18.18 and later.
 - Match the style of the surrounding code: ES modules, small functions, comments that explain why.
 
 ## Live tests

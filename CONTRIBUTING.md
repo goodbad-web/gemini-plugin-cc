@@ -39,7 +39,7 @@ Run them when you change how the plugin calls agy, and before every release.
 1. Add the release to [`plugins/gemini/CHANGELOG.md`](plugins/gemini/CHANGELOG.md).
 2. Set the version everywhere with `npm run bump-version -- X.Y.Z`; `npm run check-version` confirms it.
 3. Run the checks above and `npm run test:live`. If the live tests pass on an agy version that is not yet listed, add it to `VERIFIED_AGY_VERSIONS` in [`plugins/gemini/scripts/lib/agy.mjs`](plugins/gemini/scripts/lib/agy.mjs).
-4. Commit as `Release X.Y.Z: <summary>`, push, and wait for CI.
+4. Commit as `Release X.Y.Z: <summary>`, and push.
 5. Tag the commit `vX.Y.Z` and publish a GitHub release with the notes.
 
 ## Upstream

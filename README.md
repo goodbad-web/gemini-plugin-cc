@@ -52,8 +52,8 @@ Why use it:
 
 - **The Antigravity CLI `agy`.** The plugin looks for it on your `PATH`, in the Gemini app bundle, and in `~/.local/bin`, where the standalone installer puts it. Set `GEMINI_COMPANION_AGY_PATH` to use another binary. Tested with agy 1.3.5, 1.5.30, and 1.6.1.
 - **An agy sign-in** with a Google account that can use Antigravity. Usage counts against the quota of that account.
-- **Node.js 18.18 or later.** CI runs the tests on Node.js 18.18, 20, 22, 24, and 26.
-- macOS is the tested platform. The test suite also runs on Linux in CI, but real agy runs on Linux are not verified yet. Windows is untested, and the plugin's tool guard is off there.
+- **Node.js 18.18 or later.**
+- macOS is the tested platform. The test suite has also passed on Linux, but real agy runs on Linux are not verified yet. Windows is untested, and the plugin's tool guard is off there.
 
 ## Install
 

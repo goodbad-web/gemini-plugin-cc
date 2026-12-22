@@ -38,6 +38,9 @@ const LOCK_TIMEOUT_MS = 60000;
 const LOCK_STALE_MS = 60000;
 const LOCK_OWNERLESS_MS = 2000;
 const LOCK_RETRY_MS = 15;
+// How long Windows may refuse access to a file that another process has open or is deleting.
+const WINDOWS_BUSY_MS = 2000;
+const REMOVE_LOCK_OPTIONS = { recursive: true, force: true, maxRetries: 10, retryDelay: LOCK_RETRY_MS };
 
 /**
  * Returns the private temp folder for state outside a Claude Code session, creating it if needed.
@@ -81,12 +84,30 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/**
+ * Runs a file operation. On Windows it fails while another process has the file open or the folder
+ * is still being deleted, so it is tried again there for a moment.
+ */
+function retryWhileBusy(operation) {
+  const deadline = Date.now() + WINDOWS_BUSY_MS;
+  for (;;) {
+    try {
+      return operation();
+    } catch (error) {
+      if (process.platform !== "win32" || !["EPERM", "EACCES", "EBUSY"].includes(error?.code) || Date.now() > deadline) {
+        throw error;
+      }
+      sleepSync(LOCK_RETRY_MS);
+    }
+  }
+}
+
 /** Writes a file so that readers see either the old or the new content, never a partial one. */
 export function writeFileAtomic(filePath, content) {
   const temporary = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
   try {
     fs.writeFileSync(temporary, content, "utf8");
-    fs.renameSync(temporary, filePath);
+    retryWhileBusy(() => fs.renameSync(temporary, filePath));
   } catch (error) {
     fs.rmSync(temporary, { force: true });
     throw error;
@@ -124,7 +145,7 @@ function breakAbandonedLock(lockDir) {
   } catch (error) {
     // Breaking a lock takes milliseconds, so an old folder is from a process that died doing it.
     if (error?.code === "EEXIST" && Date.now() - fs.statSync(breakerDir).mtimeMs > LOCK_STALE_MS) {
-      fs.rmSync(breakerDir, { recursive: true, force: true });
+      fs.rmSync(breakerDir, REMOVE_LOCK_OPTIONS);
     }
     return false;
   }
@@ -132,10 +153,10 @@ function breakAbandonedLock(lockDir) {
     if (!lockIsAbandoned(lockDir)) {
       return false;
     }
-    fs.rmSync(lockDir, { recursive: true, force: true });
+    fs.rmSync(lockDir, REMOVE_LOCK_OPTIONS);
     return true;
   } finally {
-    fs.rmSync(breakerDir, { recursive: true, force: true });
+    fs.rmSync(breakerDir, REMOVE_LOCK_OPTIONS);
   }
 }
 
@@ -150,7 +171,7 @@ function withStateLock(cwd, fn) {
   let acquired = false;
   while (!acquired) {
     try {
-      fs.mkdirSync(lockDir);
+      retryWhileBusy(() => fs.mkdirSync(lockDir));
       acquired = true;
       fs.writeFileSync(path.join(lockDir, LOCK_OWNER_FILE), String(process.pid), "utf8");
     } catch (error) {
@@ -179,7 +200,7 @@ function withStateLock(cwd, fn) {
     // A lock held for too long may have been broken and may belong to another process by now.
     const owner = acquired ? readLockOwner(lockDir) : Number.NaN;
     if (acquired && !(owner > 0 && owner !== process.pid)) {
-      fs.rmSync(lockDir, { recursive: true, force: true });
+      fs.rmSync(lockDir, REMOVE_LOCK_OPTIONS);
     }
   }
 }

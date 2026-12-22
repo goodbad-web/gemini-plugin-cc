@@ -196,6 +196,50 @@ test("waiters that find the same abandoned lock do not break each other's", asyn
   assert.equal(fs.existsSync(path.join(stateDir, "state.lock.break")), false);
 });
 
+/** Makes calls of `fs[name]` on paths that match fail with EPERM: the first `times` ones. */
+function failWithEperm(t, name, pattern, times) {
+  const original = fs[name];
+  const calls = { failed: 0 };
+  t.mock.method(fs, name, (...args) => {
+    if (calls.failed < times && args.some((arg) => typeof arg === "string" && pattern.test(arg))) {
+      calls.failed += 1;
+      throw Object.assign(new Error(`EPERM: operation not permitted, ${name}`), { code: "EPERM" });
+    }
+    return original.apply(fs, args);
+  });
+  return calls;
+}
+
+function setPlatform(t, value) {
+  const original = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { ...original, value });
+  t.after(() => Object.defineProperty(process, "platform", original));
+}
+
+test("on Windows, an update waits for files that another process still has open", (t) => {
+  const workspace = makeTempDir();
+  resolveStateDir(workspace);
+  setPlatform(t, "win32");
+  const mkdir = failWithEperm(t, "mkdirSync", /state\.lock$/, 3);
+  const rename = failWithEperm(t, "renameSync", /state\.json$/, 3);
+
+  upsertJob(workspace, { id: "job-1", status: "running" });
+
+  assert.deepEqual([mkdir.failed, rename.failed], [3, 3]);
+  assert.deepEqual(loadState(workspace).jobs.map((job) => job.id), ["job-1"]);
+  assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "state.lock")), false);
+});
+
+test("a lasting permission error is reported", (t) => {
+  for (const [platform, failures] of [["linux", 1], ["win32", Infinity]]) {
+    const workspace = makeTempDir();
+    setPlatform(t, platform);
+    failWithEperm(t, "mkdirSync", /state\.lock$/, failures);
+    assert.throws(() => upsertJob(workspace, { id: "job-1", status: "running" }), /EPERM/);
+    t.mock.restoreAll();
+  }
+});
+
 test("a lock is left alone while another process is breaking it", () => {
   const workspace = makeTempDir();
   const stateDir = resolveStateDir(workspace);

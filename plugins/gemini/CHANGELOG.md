@@ -19,7 +19,7 @@
 - At the end of a session with several running jobs, all of them are stopped within the hook's time limit. Before, each job had its own wait, and the hook could be cut off before it reached the last one. A job that finishes while it is being stopped keeps its result.
 - Running jobs are never dropped from the job list, and the review gate's jobs have their own limit of 10, so they do not push the user's results out of the 50 that are kept.
 - The prompts of jobs are no longer copied into `state.json`, which is read and written with every progress update. They stay in each job's own file.
-- Two commands that find the same abandoned state lock no longer both take it, which could lose a job's update.
+- Two commands that find the same abandoned state lock no longer both take it, which could lose a job's update. On Windows, an update waits a moment for a state file or lock that another process still has open, instead of failing.
 - `/gemini:status --wait --timeout-ms 0` answers at once instead of waiting for the default four minutes, and a value that is not a number is an error.
 - A busy server ("503: the model is not available right now", "429 RESOURCE_EXHAUSTED: the model is overloaded") is reported as `capacity`. Before, such messages could show as a missing model or a used-up quota.
 - `agy --version`, `--help`, and `models` have time limits, so an agy that hangs is reported instead of blocking the command or the review gate.

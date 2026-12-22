@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.5.0
 
 - The stop-time review gate's own reviews no longer count as the user's rescues. With the gate on, `/gemini:rescue --resume` continued the gate's review instead of the last rescue, and `/gemini:result` without an id showed it. The gate's jobs are now listed as `review-gate` in `/gemini:status`, and only a job id picks one.
 - The review gate renames its own `<gemini_findings>` tag, in any spelling, where Gemini's findings contain it, so text in a finding cannot appear to end the block. Before, only the exact tag was removed.

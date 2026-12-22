@@ -230,15 +230,14 @@ test("on Windows, an update waits for files that another process still has open"
   assert.equal(fs.existsSync(path.join(resolveStateDir(workspace), "state.lock")), false);
 });
 
-test("a lasting permission error is reported", (t) => {
-  for (const [platform, failures] of [["linux", 1], ["win32", Infinity]]) {
+for (const [platform, failures] of [["linux", 1], ["win32", Infinity]]) {
+  test(`a lasting permission error is reported on ${platform}`, (t) => {
     const workspace = makeTempDir();
     setPlatform(t, platform);
     failWithEperm(t, "mkdirSync", /state\.lock$/, failures);
     assert.throws(() => upsertJob(workspace, { id: "job-1", status: "running" }), /EPERM/);
-    t.mock.restoreAll();
-  }
-});
+  });
+}
 
 test("a lock is left alone while another process is breaking it", () => {
   const workspace = makeTempDir();

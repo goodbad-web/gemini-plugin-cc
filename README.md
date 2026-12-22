@@ -1,6 +1,5 @@
 # Gemini plugin for Claude Code
 
-[![CI](https://github.com/azixxxxx/gemini-plugin-cc/actions/workflows/ci.yml/badge.svg)](https://github.com/azixxxxx/gemini-plugin-cc/actions/workflows/ci.yml)
 [![Latest release](https://img.shields.io/github/v/release/azixxxxx/gemini-plugin-cc?sort=semver)](https://github.com/azixxxxx/gemini-plugin-cc/releases)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-d97757.svg)](https://code.claude.com/docs/en/plugins)

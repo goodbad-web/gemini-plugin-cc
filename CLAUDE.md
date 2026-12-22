@@ -12,7 +12,7 @@ A Claude Code plugin (`plugins/gemini`, published through the marketplace file a
 npm ci
 npm test                 # whole suite against a fake agy; takes a few minutes
 npm run build            # type check only (tsc, noEmit) of plugins/gemini/scripts
-npm run check-version    # the version must match in all metadata files; CI checks it
+npm run check-version    # the version must match in all metadata files
 
 node --test tests/git.test.mjs                                      # one file
 node --test --test-name-pattern="fitEffortToModel" tests/agy.test.mjs   # one test
@@ -21,7 +21,7 @@ claude plugin validate --strict .
 claude plugin validate --strict plugins/gemini
 ```
 
-There is no linter. CI runs the tests, type check, version check, and both validations, and on Windows the type check and `npm run test:portable`, the test files that need no fake agy (listed in `package.json`).
+There is no linter and no CI: run the tests, type check, version check, and both validations locally. On Windows, run `npm run test:portable`, the test files that need no fake agy (listed in `package.json`).
 
 If this plugin is installed, its SessionStart hook exports `GEMINI_COMPANION_PLUGIN_DATA` into Claude Code's Bash calls, which moves job state and the guard folder. A test file that uses either must delete the variable at the top, as `tests/agy.test.mjs`, `tests/runtime.test.mjs`, and `tests/state.test.mjs` do.
 
